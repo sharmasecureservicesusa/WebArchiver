@@ -13,6 +13,7 @@ from django.urls import path, reverse
 from django.utils.html import format_html
 from django.views.decorators.http import require_POST
 
+from archivebox.core.admin_permissions import ScopedAdminMixin
 from archivebox.base_models.admin import BaseModelAdmin, ConfigEditorMixin
 from archivebox.personas.forms import PersonaAdminForm
 from archivebox.personas.models import Persona
@@ -37,7 +38,17 @@ class PersonaSnapshotDomainListFilter(admin.SimpleListFilter):
         return queryset
 
 
-class PersonaAdmin(ConfigEditorMixin, BaseModelAdmin):
+class PersonaAdmin(ScopedAdminMixin, ConfigEditorMixin, BaseModelAdmin):
+    # Editing host configuration or browser state requires machine administrator access.
+    def has_add_permission(self, request):
+        return request.user.is_superuser
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+    def has_delete_permission(self, request, obj=None):
+        return request.user.is_superuser
+
     reserve_sqlite_config_writer = True
     form = PersonaAdminForm
     change_form_template = "admin/personas/persona/change_form.html"
@@ -198,8 +209,18 @@ class PersonaAdmin(ConfigEditorMixin, BaseModelAdmin):
         if form.is_valid():
             from django.core.exceptions import ValidationError
 
+            from archivebox.storage.inputs import PERSONA_FILES, PersonaChanged, refresh_persona
+            from archivebox.storage.personas import publish_profile
+
             try:
-                form.apply(persona)
+                persona.ensure_dirs()
+                with persona.lock_runtime_for_crawl():
+                    refresh_persona(persona, profile=True)
+                    form.apply(persona)
+                    if not inspecting:
+                        publish_profile(persona, PERSONA_FILES)
+            except PersonaChanged as error:
+                form.add_error(None, str(error))
             except ValidationError as error:
                 form.add_error(None, error)
             except ValueError:
@@ -223,17 +244,22 @@ class PersonaAdmin(ConfigEditorMixin, BaseModelAdmin):
         return JsonResponse({"errors": form.errors.get_json_data()}, status=400)
 
     def duplicate_settings_view(self, request, object_id):
+        # Duplicating settings creates a Persona and copies capture configuration.
+        if not self.has_add_permission(request):
+            raise PermissionDenied
         source = self.get_object(request, str(object_id))
         if source is None:
             raise Http404
-        if not self.has_view_or_change_permission(request, source) or not self.has_add_permission(request):
+        if not self.has_view_or_change_permission(request, source):
             raise PermissionDenied
 
         from archivebox.config.common import is_sensitive_config_key
+        from archivebox.storage.inputs import PERSONA_KEY
 
         # Browser-state references would make the new persona reuse the source's
         # identity even without copying files. Credentials stay write-only.
         identity_keys = {
+            PERSONA_KEY,
             "COOKIES_FILE",
             "AUTH_STORAGE_FILE",
             "CHROME_USER_DATA_DIR",

@@ -478,6 +478,34 @@ def test_screenshot_uploads_and_server_capture_have_separate_previews(client, ap
         assert re.findall(r'<img src="[^"]*/(screenshot[^"]+)"', preview.content.decode()) == ["screenshot-1.png", "screenshot-2.png"]
 
 
+def test_snapshot_card_metadata_only_serves_declared_json(admin_client, snapshot, real_hash_projection):
+    _, result = real_hash_projection
+    directory = Path(snapshot.output_dir) / "seo"
+    directory.mkdir(parents=True, exist_ok=True)
+    metadata = {"author": "Peter Zhu", "article:published_time": "2026-12-19"}
+    (directory / "seo.json").write_text(json.dumps(metadata))
+    (directory / "jsonld.json").write_text(json.dumps(metadata))
+    (directory / "other.json").write_text(json.dumps(metadata))
+    result.plugin = "seo"
+    result.status = "succeeded"
+    result.output_files = {name: {"size": (directory / name).stat().st_size} for name in ("seo.json", "other.json")}
+    result.save(update_fields=["plugin", "status", "output_files"])
+
+    def url(name):
+        return reverse("admin:core_snapshot_preview", args=(snapshot.pk, "seo", name), query={"metadata": 1})
+
+    response = admin_client.get(url("seo.json"), HTTP_HOST=ADMIN_TEST_HOST)
+    assert response.status_code == 200
+    assert response.json() == metadata
+    assert response["X-Content-Type-Options"] == "nosniff"
+    assert "private" in response["Cache-Control"]
+    assert Client().get(url("seo.json"), HTTP_HOST=ADMIN_TEST_HOST).status_code == 302
+    for name in ("other.json", "jsonld.json"):
+        assert admin_client.get(url(name), HTTP_HOST=ADMIN_TEST_HOST).status_code == 404
+    (directory / "seo.json").write_text("<html></html>")
+    assert admin_client.get(url("seo.json"), HTTP_HOST=ADMIN_TEST_HOST).status_code == 404
+
+
 def test_snapshot_grid_serves_extension_preview_from_authenticated_admin_origin(admin_client, snapshot, real_hash_projection):
     _process, result = real_hash_projection
     preview_dir = Path(snapshot.output_dir) / "chrome_extension_screenshot"
@@ -1347,6 +1375,7 @@ class TestSnapshotProgressStats:
     def test_static_snapshot_detail_uses_same_output_cards_with_relative_files(
         self,
         snapshot,
+        admin_user,
         recursive_test_site,
         cached_abxpkg_lib_dir,
     ):
@@ -1374,7 +1403,8 @@ class TestSnapshotProgressStats:
 
         output_dir = Path(snapshot.output_dir)
         request = RequestFactory().get(f"/{snapshot.url_path}/index.html", HTTP_HOST=ADMIN_TEST_HOST)
-        request.user = AnonymousUser()
+        # The local capture is private. Its live Graph requires an authorized viewer.
+        request.user = admin_user
         live_html = SnapshotView.render_live_index(request, snapshot).content.decode()
 
         snapshot.write_html_details()
@@ -1384,8 +1414,11 @@ class TestSnapshotProgressStats:
 
         # A static export has the same saved cards, but cannot link to the
         # server-side Graph view because it is not an exported artifact.
-        static_cards = re.findall(r'data-plugin-name="([^"]+)"', static_html)
-        live_cards = re.findall(r'data-plugin-name="([^"]+)"', live_html)
+        # The inline CSS also contains selectors for individual plugins.
+        from lxml import html
+
+        static_cards = html.fromstring(static_html).xpath("//div/@data-plugin-name")
+        live_cards = html.fromstring(live_html).xpath("//div/@data-plugin-name")
         assert static_cards == [wget_result.plugin]
         assert live_cards == [*static_cards, "networkgraph"]
         assert f'data-plugin-name="{wget_result.plugin}"' in static_html
@@ -1802,10 +1835,11 @@ class TestAdminSnapshotListView:
         assert body.index('class="card-tags"') < body.index('class="card-date"')
         assert "research" in body
 
-    def test_view_mode_switcher_present(self, client, admin_user):
+    def test_view_mode_switcher_present(self, client, admin_user, snapshot):
         """Desktop and mobile offer the same installed snapshot views."""
         from lxml.html import fromstring
 
+        from archivebox.core.models import ArchiveResult
         from archivebox.plugins.discovery import get_snapshot_list_views
 
         client.force_login(admin_user)
@@ -1822,8 +1856,8 @@ class TestAdminSnapshotListView:
         (menu,) = document.xpath('//*[@id="library-mode-menu"]')
         assert not menu.xpath(".//select")
         buttons = menu.xpath('./*[@role="group"][last()]/button[@role="menuitemradio"]')
-        assert [button.get("value") for button in buttons] == sorted(views)
-        assert [button.findtext("span") for button in buttons] == [views[name]["title"] for name in sorted(views)]
+        assert [button.get("value") for button in buttons] == list(views)
+        assert [button.findtext("span") for button in buttons] == [views[name]["title"] for name in views]
         for button in buttons:
             name = button.get("value")
             if name in ("grid", "list", "vidgrid") or views[name]["icon"]:
@@ -1832,6 +1866,17 @@ class TestAdminSnapshotListView:
         assert reverse("admin:grid").encode() in response.content
 
         assert list(views)[:2] == ["list", "grid"]
+        if "articlegrid" in views:
+            assert list(views)[:4] == ["list", "grid", "vidgrid", "articlegrid"]
+            assert views["articlegrid"]["title"] == "Articles"
+            assert views["articlegrid"]["query"] == "filetype:article"
+            article = ArchiveResult.objects.create(
+                snapshot=snapshot,
+                plugin="defuddle",
+                status="succeeded",
+                output_str="defuddle/content.html",
+                output_files={"content.html": {"size": 3100}, "content.txt": {"size": 1200}},
+            )
         for name, mode in views.items():
             if not mode["plugin"]:
                 continue
@@ -1852,6 +1897,13 @@ class TestAdminSnapshotListView:
             document = fromstring(view.content)
             assert document.get_element_by_id("snapshot-view-toggle").value == name
             assert document.xpath('//*[@id="library-mode-menu"]//button[@aria-checked="true"]/@value') == [name]
+            if name == "articlegrid":
+                (card,) = document.find_class("card")
+                assert card.find_class("card-url")[0].get("href") == snapshot.url
+                (preview,) = card.find_class("card-thumbnail")
+                assert preview.get("href").endswith("?header=collapsed#defuddle/content.html")
+                assert card.find_class("card-title")[0].find("a").get("href") == preview.get("href")
+                assert f"/_card/{article.pk}?" in preview.find(".//iframe").get("src")
 
     def test_change_view_renders_real_redo_failed_action(self, client, admin_user, snapshot):
         client.force_login(admin_user)
@@ -2737,6 +2789,7 @@ def test_compact_snapshot_grid_and_svg_permissions(live_server, browser_runtime,
         expect(page.locator("template[data-snapshot-permissions-menu]")).to_have_count(1)
         expect(page.locator(".snapshot-permissions-menu")).to_have_count(0)
         button.press("Enter")
+        expect(row.locator(".share-heading")).to_have_text(f"Share: {title}")
         selected_permission = row.get_by_role("menuitemradio", name="Unlisted")
         expect(selected_permission).to_be_focused()
         expect(selected_permission).to_have_attribute("aria-checked", "true")
@@ -2766,6 +2819,7 @@ def test_compact_snapshot_grid_and_svg_permissions(live_server, browser_runtime,
         expect(panel.locator("template[data-snapshot-permissions-menu]")).to_have_count(1)
         row = panel.locator("#result_list tbody tr").filter(has_text=title)
         row.locator(".snapshot-permissions-button").click()
+        expect(row.locator(".share-heading")).to_have_text(f"Share: {title}")
         expect(row.get_by_role("menuitemradio", name="Private")).to_have_attribute("aria-checked", "true")
         browser.close()
     today.refresh_from_db()
@@ -2873,6 +2927,82 @@ def test_snapshot_folder_action_is_one_native_button_menu(admin_client, snapshot
     assert choices.json()["choices"] == [{"id": str(folder.pk), "name": "Research"}]
 
 
+@pytest.mark.parametrize("per_page", [2, 1])
+def test_album_selection_submits_only_the_selected_snapshot(configured_snapshot_admin, browser_runtime, admin_user, crawl, per_page):
+    import wave
+
+    from playwright.sync_api import expect, sync_playwright
+
+    from archivebox.core.models import ArchiveResult, Snapshot
+    from archivebox.plugins.discovery import get_snapshot_list_views
+    from archivebox.tests.conftest import set_machine_config
+
+    # The same track appears both in an album capture and as a separate
+    # snapshot. Grouping them visually must never change action ownership.
+    snapshots = []
+    for path, tracks in (("album/aerial-drift", ("Wanderer", "Lifted")), ("track/lifted-3", ("Lifted",))):
+        snapshot = Snapshot.objects.create(crawl=crawl, url=f"https://lofigirl.bandcamp.com/{path}", title="Aerial drift")
+        snapshots.append(snapshot)
+        output = snapshot.output_dir / "ytdlp"
+        output.mkdir(parents=True)
+        for title in tracks:
+            with wave.open(str(output / f"{title}.wav"), "wb") as audio:
+                audio.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
+                audio.writeframes(bytes(176400))
+            (output / f"{title}.info.json").write_text(json.dumps({"album": "Aerial drift", "artist": "MEGAS", "track": title}))
+        files = {file.name: {"size": file.stat().st_size} for file in output.iterdir()}
+        ArchiveResult.objects.create(snapshot=snapshot, plugin="ytdlp", status="succeeded", output_files=files)
+
+    set_machine_config(SNAPSHOTS_PER_PAGE=per_page)
+    origin = configured_snapshot_admin.url
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=str(browser_runtime["chrome_binary"]), args=browser_runtime["chrome_args"])
+        page = browser.new_page()
+        page.goto(f"{origin}/admin/login/")
+        page.locator("#id_username").fill(admin_user.username)
+        page.locator("#id_password").fill("testpassword")
+        page.locator('input[type="submit"]').click()
+        modes = {"musiclist"} if per_page == 1 else {"grid", "musiclist"}
+        for mode in get_snapshot_list_views().keys() & modes:
+            route = reverse("admin:grid") if mode == "grid" else reverse("admin:core_snapshot_changelist") + f"?view={mode}"
+            if per_page == 1:
+                # The two captures must join the same album across a real
+                # page boundary, with one action input per snapshot.
+                with page.expect_response(lambda response: parse_qs(urlsplit(response.url).query).get("p") == ["2"]) as second:
+                    page.goto(origin + route + "&q=filetype%3Amusic")
+                    # Pagination starts listening for scroll after the search stream settles.
+                    expect(page.locator(".changelist-footer.infinite-scroll")).to_be_attached()
+                    page.locator(".music-tracks .music-row").first.hover()
+                    page.mouse.wheel(0, 240)
+                    expect(page.locator(".music-tracks .music-row")).to_have_count(3)
+                assert second.value.ok
+                expect(page.locator(".snapshot-pagination")).to_be_hidden()
+                expect(page.locator(".action-page-select")).to_have_text("2")
+                assert "p" not in parse_qs(urlsplit(page.url).query)
+            else:
+                page.goto(origin + route)
+            if mode == "musiclist":
+                expect(page.locator(".music-album")).to_have_count(1)
+                expect(page.locator(".music-cover strong")).to_have_text("Aerial drift")
+                expect(page.locator(".music-cover small")).to_have_text("MEGAS")
+                boxes = page.locator(".music-tracks input[type=checkbox]")
+                expect(boxes).to_have_count(3)
+                page.locator(".music-tracks .music-row").filter(has_text="Wanderer").locator("input").check()
+            else:
+                boxes = page.locator(".card input.action-select")
+                page.locator(f'input.action-select[value="{snapshots[0].pk}"]').check()
+            checked = boxes.and_(page.locator(":checked"))
+            expect(checked).to_have_count(2 if mode == "musiclist" else 1)
+            expect(page.locator(".action-selected-current")).to_have_text("1")
+            expect(page.locator(".action-buttons")).to_be_visible()
+            posted = page.locator("#changelist-form").evaluate("form => new FormData(form).getAll('_selected_action')")
+            assert posted == [str(snapshots[0].pk)]
+            checked.first.uncheck()
+            expect(checked).to_have_count(0)
+            expect(page.locator(".action-buttons")).to_be_hidden()
+        browser.close()
+
+
 @pytest.mark.parametrize("grid", [False, True])
 def test_mobile_selection_menu_preserves_django_scope(configured_snapshot_admin, browser_runtime, admin_user, crawl, grid):
     from playwright.sync_api import sync_playwright, expect
@@ -2905,6 +3035,10 @@ def test_mobile_selection_menu_preserves_django_scope(configured_snapshot_admin,
         menu = page.locator("#snapshot-count-menu")
         boxes = page.locator("#changelist-form input.action-select")
         expect(boxes).to_have_count(50)
+        # The deferred count can replace the lookahead between clicks. Verify
+        # the actual filtered total before comparing selection labels against it.
+        expect(summary).to_have_attribute("data-display-count", "53")
+        display_count = "53"
         expect(count).to_have_text(display_count)
         expect(page.locator(".action-buttons")).not_to_be_visible()
         count.click()
@@ -2994,6 +3128,10 @@ def test_mobile_view_only_staff_keep_filters(configured_snapshot_admin, browser_
         page.locator('input[type="submit"]').click()
         page.goto(f"{configured_snapshot_admin.url}/admin/core/snapshot/")
         page.locator(".snapshot-count-toggle").click()
+        expect(page.locator(".action-summary .action-counter")).to_have_attribute("data-actions-icnt", "1")
+        expect(page.locator(".action-summary .action-match-count-static")).to_have_text("1")
+        expect(page.locator("#snapshot-count-menu [data-selection=matches]")).to_have_count(0)
+        expect(page.locator("#changelist-form select[name=action]")).to_have_count(0)
         page.get_by_role("menuitem", name="Advanced filters…").click()
         expect(page.locator("#changelist-filter")).to_be_visible()
         expect(page.locator(".snapshot-mobile-mode")).to_be_visible()

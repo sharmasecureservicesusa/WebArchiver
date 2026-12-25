@@ -16,13 +16,33 @@ class CoreConfig(AppConfig):
 
         from django.contrib import admin
         from django.contrib.admin import sites
+        from django.contrib.auth.models import update_last_login
+        from django.contrib.auth.signals import user_logged_in
         from archivebox.core.admin_site import archivebox_admin
+
+        # Register once at startup. Disconnecting around an individual login
+        # would suppress last_login for other requests sharing this process.
+        def record_login(sender, user, request=None, **kwargs):
+            if not getattr(request, "migration_warning", ""):
+                update_last_login(sender, user, request=request, **kwargs)
+
+        user_logged_in.disconnect(dispatch_uid="update_last_login")
+        user_logged_in.connect(record_login, dispatch_uid="update_last_login", weak=False)
 
         register_webhooks(
             self.get_model("Snapshot"),
             events={
                 key: EVENTS[key]
-                for key in ("BEFORE_QUEUE", "BEFORE_CAPTURE", "CAPTURE_COMPLETED", "TAGGED", "UNTAGGED", "FOLDER_ENTERED", "FOLDER_LEFT")
+                for key in (
+                    "BEFORE_QUEUE",
+                    "BEFORE_CAPTURE",
+                    "CAPTURE_COMPLETED",
+                    "TAGGED",
+                    "UNTAGGED",
+                    "FOLDER_ENTERED",
+                    "FOLDER_LEFT",
+                    "PERIODIC",
+                )
             }
             | {key: {"legacy": True} for key in ("M2M_ADD", "M2M_REMOVE", "M2M_CLEAR")},
         )

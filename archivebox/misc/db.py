@@ -7,15 +7,17 @@ Post-bootstrap: requires archivebox.config constants and uses Django lazily
 
 __package__ = "archivebox.misc"
 
+from functools import lru_cache
 from io import StringIO
 from pathlib import Path
 from typing import TextIO
 from typing import Any
 import fcntl
 import os
+import socket
 import time
 from collections.abc import Callable
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from sqlite3 import OperationalError as SQLiteOperationalError
 
 from archivebox.config import CONSTANTS
@@ -29,6 +31,42 @@ from archivebox.misc.util import enforce_types
 # section. Code elsewhere should call these helpers instead of checking
 # ``connection.vendor``, building ``DATABASES`` entries, or touching
 # ``CONSTANTS.DATABASE_FILE`` directly.
+
+
+def preview_timed_out(error):
+    cause = error.__cause__
+    return getattr(cause, "sqlite_errorcode", None) == 9 or getattr(cause, "sqlstate", None) == "57014"
+
+
+@contextmanager
+def preview_query_budget(using, milliseconds=200):
+    """Do not let a typed predicate or an unindexed sort monopolize the DB."""
+    from django.db import connections, transaction
+
+    connection = connections[using]
+    if connection.vendor == "sqlite":
+        connection.ensure_connection()
+        raw = connection.connection
+        deadline = time.monotonic() + milliseconds / 1000
+        raw.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1_000)
+        try:
+            yield
+        finally:
+            raw.set_progress_handler(None, 0)
+    else:
+        previous = None
+        nested = connection.in_atomic_block
+        with transaction.atomic(using=using):
+            with connection.cursor() as cursor:
+                # SET LOCAL lasts until the outer transaction commits. Restore
+                # its deadline on success; PostgreSQL restores it on rollback.
+                if nested:
+                    cursor.execute("SHOW statement_timeout")
+                    previous = cursor.fetchone()[0]
+                cursor.execute("SELECT set_config('statement_timeout', %s, true)", [f"{milliseconds}ms"])
+                yield
+                if previous is not None:
+                    cursor.execute("SELECT set_config('statement_timeout', %s, true)", [previous])
 
 
 @contextmanager
@@ -69,9 +107,9 @@ def is_postgres(config: Any | None = None) -> bool:
 
 
 def uses_crawl_claims() -> bool:
-    # PostgreSQL can span hosts. SQLite replicas must explicitly identify
-    # each container so local takeover never mistakes a peer for a restart.
-    return is_postgres() or bool(os.environ.get("ARCHIVEBOX_MACHINE_ID", "").strip())
+    # A stable, explicit identity opts a runner into keeping whole crawls
+    # across local takeovers. Either database can serve one or many runners.
+    return bool(os.environ.get("ARCHIVEBOX_MACHINE_ID", "").strip())
 
 
 def notify_snapshot_sealed(pk) -> None:
@@ -92,6 +130,7 @@ def notify_snapshot_sealed(pk) -> None:
 
 @contextmanager
 def listen_for_snapshot_seals():
+    from selectors import DefaultSelector, EVENT_READ
     from django.conf import settings
     from django.db import connection
     from uuid import UUID
@@ -107,48 +146,73 @@ def listen_for_snapshot_seals():
 
     # LISTEN needs a stable session across the worker's close_old_connections
     # calls. Never keep a transaction open while uploading to the bucket.
-    with _psycopg_connect() as listener:
+    with _psycopg_connect() as listener, DefaultSelector() as selector:
         listener.autocommit = True
         listener.execute("LISTEN archivebox_snapshot_sealed")
+        selector.register(listener, EVENT_READ)
+        ids: set[UUID] = set()
+
+        def receive(event):
+            with suppress(ValueError):
+                ids.add(UUID(hex=event.payload))
+
+        listener.add_notify_handler(receive)
 
         def wait(timeout):
-            ids = set()
-            for event in listener.notifies(timeout=timeout, stop_after=1):
-                with suppress(ValueError):
-                    ids.add(UUID(hex=event.payload))
-            return ids
+            nonlocal ids
+            if selector.select(timeout):
+                # A full socket can block PostgreSQL halfway through sending a
+                # burst. Polling until the socket is momentarily empty races
+                # the sender. Consume through a reply on the same connection
+                # so psycopg delivers the queued notifications as one batch.
+                listener.execute("SELECT 1")
+            batch, ids = ids, set()
+            return batch
 
         yield wait
 
 
 def notify_storage_upload(pk) -> None:
     """Wake readers after the upload claim has been released."""
+    notify_db_change(f"storage_{pk.hex}")
+
+
+def notify_db_change(channel: str) -> None:
     from django.db import connection
 
     if connection.vendor == "postgresql":
         with connection.cursor() as cursor:
-            cursor.execute("SELECT pg_notify(%s, '')", [f"storage_{pk.hex}"])
+            cursor.execute("SELECT pg_notify(%s, '')", [channel])
 
 
 def wait_for_storage_upload(pk, active: Callable[[], bool], *, recent: bool) -> None:
     """Wait briefly for publication without holding a transaction or polling S3."""
+    wait_for_db_change(f"storage_{pk.hex}", active, recent=recent)
+
+
+def wait_for_db_change(channel: str, active: Callable[[], bool], *, recent: bool = False, timeout: float = 2) -> None:
     from django.db import connection
 
     if connection.vendor == "postgresql":
-        # Subscribe before checking the claim again so we cannot miss its release.
-        channel = f"storage_{pk.hex}"
+        # Subscribe before rechecking the condition so a commit racing
+        # with LISTEN cannot leave the consumer asleep.
+        channel = connection.ops.quote_name(channel)
         with connection.cursor() as cursor:
             cursor.execute(f"LISTEN {channel}")
             try:
                 if recent or active():
-                    with closing(connection.connection.notifies(timeout=2, stop_after=1)) as notifications:
+                    with (
+                        connection.wrap_database_errors,
+                        closing(connection.connection.notifies(timeout=timeout, stop_after=1)) as notifications,
+                    ):
                         next(notifications, None)
             finally:
-                cursor.execute(f"UNLISTEN {channel}")
+                if not connection.connection.closed:
+                    cursor.execute(f"UNLISTEN {channel}")
         return
 
     # SQLite's data_version changes when another connection commits. Only
-    # query Process after a change, and close the cursor before sleeping.
+    # recheck after a change, and close the cursor before sleeping.
     def version():
         with connection.cursor() as cursor:
             cursor.execute("PRAGMA data_version")
@@ -157,7 +221,7 @@ def wait_for_storage_upload(pk, active: Callable[[], bool], *, recent: bool) -> 
     previous = version()
     if not recent and not active():
         return
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + timeout
     while (remaining := deadline - time.monotonic()) > 0:
         time.sleep(min(0.1, remaining))
         current = version()
@@ -203,12 +267,12 @@ def _psycopg_connect(dbname: str | None = None, connect_timeout: int = 5):
 def database_exists() -> bool:
     """True if this collection's database has been initialized.
 
-    sqlite: the index.sqlite3 file exists on disk.
+    sqlite: the configured database file exists on disk.
     postgres: the configured database is reachable and contains the
     django_migrations table. Safe to call before Django is set up.
     """
     if not is_postgres():
-        return os.path.isfile(CONSTANTS.DATABASE_FILE)
+        return os.path.isfile(database_display_location())
     try:
         with _psycopg_connect() as conn:
             row = conn.execute("SELECT to_regclass('django_migrations')").fetchone()
@@ -238,14 +302,16 @@ def load_db_machine_configs(config, *, required=False) -> list[dict]:
             ]
         return [value for value in configs if isinstance(value, dict)]
     except Exception as err:
-        if required and is_postgres(config):
-            from psycopg.errors import UndefinedTable
+        if required:
+            # A new collection has no Machine table yet. A read failure on
+            # either backend must never silently drop the bucket or signing key.
+            if is_postgres(config):
+                from psycopg.errors import UndefinedTable
 
-            # Before the first init migration there is no Machine table.
-            # A connection failure, however, must never turn a shared node
-            # into a local collection with a new signing key and no bucket.
-            if not isinstance(err, UndefinedTable):
+                if isinstance(err, UndefinedTable):
+                    return []
                 raise RuntimeError("Cannot load collection settings from PostgreSQL") from err
+            raise RuntimeError("Cannot load collection settings from SQLite") from err
         logging.getLogger(__name__).warning("Unable to read collection settings from DB (%s)", type(err).__name__)
         return []
 
@@ -270,7 +336,9 @@ def load_db_secret(config, *, configs=None) -> str | None:
 def database_display_location() -> str:
     """Human-readable location of the database (file path or postgres DSN)."""
     if not is_postgres():
-        return str(CONSTANTS.DATABASE_FILE)
+        from archivebox.config.common import get_config
+
+        return str(get_config().DATABASE_NAME)
     params = postgres_db_params()
     return f"postgresql://{params['USER']}@{params['HOST']}:{params['PORT']}/{params['NAME']}"
 
@@ -483,7 +551,7 @@ def log_sqlite_lock_holders(console: Any, *, db_path: Path = CONSTANTS.DATABASE_
         if len(holders) > limit:
             console.print(f"[yellow]    ... {len(holders) - limit} more[/yellow]")
     else:
-        console.print("[yellow]    No local process with index.sqlite3 open was visible to this user.[/yellow]")
+        console.print(f"[yellow]    No local process with {db_path.name} open was visible to this user.[/yellow]")
 
 
 def sqlite_lock_error(error: BaseException) -> bool:
@@ -520,39 +588,198 @@ def retry_sqlite_locks(action: Callable[[], Any], *, label: str, stderr: TextIO 
 
         connections.close_all()
         console.print(f"[yellow][*] SQLite database is locked while {label}; retrying in {sleep_for:g}s...[/yellow]")
-        log_sqlite_lock_holders(console)
+        log_sqlite_lock_holders(console, db_path=Path(database_display_location()))
         with console.status("[yellow]Waiting for SQLite database lock to clear...[/yellow]", spinner="dots"):
             time.sleep(sleep_for)
 
 
 @contextmanager
+def read_only_connection():
+    """Protect incidental writes during view rendering without a long transaction."""
+    from django.db import connection
+
+    with connection.cursor() as cursor:
+        if connection.vendor == "postgresql":
+            cursor.execute("SET default_transaction_read_only = on")
+            restore = "RESET default_transaction_read_only"
+        else:
+            cursor.execute("PRAGMA query_only")
+            restore = "PRAGMA query_only = ON" if cursor.fetchone()[0] else "PRAGMA query_only = OFF"
+            cursor.execute("PRAGMA query_only = ON")
+        try:
+            yield
+        finally:
+            # The next request may reuse this connection after the upgrade.
+            cursor.execute(restore)
+
+
+def migration_node() -> str:
+    return os.environ.get("ARCHIVEBOX_MACHINE_ID", "").strip() or socket.gethostname()
+
+
+def _migration_label() -> str:
+    # PostgreSQL application_name holds at most 63 bytes. Keep the time and
+    # release first so a long hostname only truncates the display name.
+    return f"abx {int(time.time())} {CONSTANTS.VERSION} {migration_node()}".encode()[:63].decode(errors="ignore")
+
+
+def migration_in_progress(*, details=False) -> bool | str:
+    """Observe the existing migrate lock without joining the queue of migrators."""
+    from django.db import connection
+
+    if connection.vendor == "postgresql":
+        # The one-bigint advisory key is exposed in pg_locks as two unsigned
+        # halves. hashtext returns a signed int32, so its high half sign-extends.
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT pid FROM pg_locks
+                    WHERE locktype = 'advisory' AND mode = 'ExclusiveLock' AND granted AND objsubid = 1
+                      AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                      AND classid = (hashtext('archivebox.migrate') >> 31)::oid
+                      AND objid = hashtext('archivebox.migrate')::oid
+            """)
+            owner = cursor.fetchone()
+            if not owner or not details:
+                return bool(owner)
+            # The existing progress observer advertises the latest counters
+            # on its own session, even when the DDL session is busy.
+            prefix = f"abx:{owner[0]} "
+            cursor.execute(
+                "SELECT pid, application_name FROM pg_stat_activity WHERE datname=current_database() AND (pid=%s OR application_name LIKE %s)",
+                [owner[0], prefix + "%"],
+            )
+            sessions = dict(cursor.fetchall())
+            label = sessions.pop(owner[0], "")
+            sample = next(iter(sessions.values()), "").removeprefix(prefix)
+            return f"{label}\n{sample}".strip() or True
+
+    # The file survives a crash. Only the kernel lock means work is active.
+    try:
+        with Path(connection.settings_dict["NAME"]).resolve().with_name("migrate.lock").open("rb") as lock_file:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return (lock_file.read(512).decode(errors="replace").strip() if details else "") or True
+    except FileNotFoundError:
+        return False
+    return False
+
+
+@lru_cache(maxsize=1)
+def _migration_reader(path, pid, device, inode):
+    import sqlite3
+
+    # A SELECT on the caller's deferred SQLite transaction would pin a WAL
+    # snapshot. Another writer could then make its first INSERT fail with
+    # SQLITE_BUSY_SNAPSHOT. Follow the database inode across restores/forks.
+    return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, check_same_thread=False)
+
+
+def collection_read_only() -> bool:
+    return bool(migration_in_progress()) or any(migration_state(serving=True)[:2])
+
+
+def require_writable():
+    from django.db import DatabaseError, connection
+
+    try:
+        read_only = collection_read_only()
+    except DatabaseError:
+        # The transfer thread outlives individual requests and DB sessions.
+        connection.close_if_unusable_or_obsolete()
+        raise
+    if read_only:
+        raise DatabaseError("Collection is read-only during database maintenance")
+
+
+def install_write_guard(sender, connection, **kwargs):
+    if connection.alias == "default" and _guard_write not in connection.execute_wrappers:
+        connection.execute_wrappers.append(_guard_write)
+
+
+def _guard_write(execute, sql, params, many, context):
+    from django.db import DatabaseError
+    from archivebox.crawls.locks import crawl_claim_lost, lifecycle_locks_held
+
+    db = context["connection"]
+    # Django sends transaction control through the same wrapper. Include
+    # bulk writes, raw DML and writable CTEs, which bypass model signals.
+    words = str(sql)[:64].split(None, 1)
+    command = words[0].upper() if words else ""
+    if getattr(db, "_migration_owner", None) is db.connection or command in {
+        "SELECT",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "RELEASE",
+        "PRAGMA",
+        "SET",
+        "RESET",
+        "SHOW",
+    }:
+        return execute(sql, params, many, context)
+
+    # An already running hook can finish during maintenance. Pause its
+    # result before opening a transaction, never with existing row locks.
+    wait = db.get_autocommit() and lifecycle_locks_held()
+    if command == "BEGIN" and not wait:
+        return execute(sql, params, many, context)
+    # A startup check can't protect a suspended worker. Serialize only the
+    # actual write with schema changes, never a crawl, hook or B2 request.
+    postgres = db.vendor == "postgresql"
+    if postgres:
+        # A transaction-level lock acquired in autocommit would be gone
+        # before the write. Reuse an enclosing atomic block if present.
+        scope = db.connection.transaction() if db.get_autocommit() else nullcontext()
+    else:
+        scope = Path(db.settings_dict["NAME"]).resolve().with_name("migrate.lock").open("a+")
+
+    with db.wrap_database_errors, scope as lock:
+        if not postgres:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH if wait else fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise DatabaseError("Database migration in progress") from error
+        state = migration_state(serving=True, guard_write=True, wait=wait)
+        if wait and crawl_claim_lost():
+            raise DatabaseError("Crawl claim expired during database maintenance")
+        if any(state[:2]):
+            raise DatabaseError("Database migrations do not match this ArchiveBox version")
+        return execute(sql, params, many, context)
+
+
+@contextmanager
 def migration_lock(stdout: TextIO | None = None):
-    from archivebox.config.paths import get_or_create_working_tmp_dir
+    from django.db import connection
     from rich.console import Console
 
-    if is_postgres():
-        # Each server has a private tmp directory. Serialize Django migration
-        # plans in the target database so a second init rechecks the applied
-        # migrations after the first finishes. Closing this dedicated session
-        # releases the lock, including on failure. No crawl holds this lock.
-        with _psycopg_connect() as db:
-            db.autocommit = True
-            db.execute("SELECT pg_advisory_lock(hashtext('archivebox.migrate'))")
-            yield
+    connection.ensure_connection()
+    if connection.vendor == "postgresql":
+        # Tie ownership to the actual DDL session. A separate lock session
+        # could disconnect while the first migrator was still changing tables.
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_lock(hashtext('archivebox.migrate')), current_setting('application_name')")
+            previous = cursor.fetchone()[1]
+            connection._migration_owner = connection.connection
+            try:
+                cursor.execute("SELECT set_config('application_name', %s, false)", [_migration_label()])
+                yield
+            finally:
+                connection._migration_owner = None
+                # manage migrate closes the session itself before returning.
+                if not cursor.connection.closed:
+                    cursor.execute(
+                        "SELECT pg_advisory_unlock(hashtext('archivebox.migrate')), set_config('application_name', %s, false)",
+                        [previous],
+                    )
         return
 
-    if uses_crawl_claims():
-        from archivebox.config.common import get_config
-
-        # Replicas have private temp and socket directories. Put the flock
-        # beside SQLite so every container opens the same inode, even on init.
-        lock_path = Path(get_config().DATABASE_NAME).resolve().with_name("migrate.lock")
-    else:
-        tmp_dir = get_or_create_working_tmp_dir(autofix=True, quiet=False)
-        assert tmp_dir is not None
-        lock_path = tmp_dir / "migrate.lock"
+    # CLI and server can have private temp directories even on the same
+    # host. Every process migrating this file must open the same inode.
+    lock_path = Path(database_display_location()).resolve().with_name("migrate.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+") as lock_file:
+    lock_path.touch(exist_ok=True)
+    with lock_path.open("r+") as lock_file:
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -567,9 +794,16 @@ def migration_lock(stdout: TextIO | None = None):
                         break
                     except BlockingIOError:
                         time.sleep(1.0)
+        lock_file.truncate(0)
+        lock_file.write(_migration_label() + "\n")
+        lock_file.flush()
+        connection._migration_file = lock_file
+        connection._migration_owner = connection.connection
         try:
             yield
         finally:
+            connection._migration_owner = None
+            connection._migration_file = None
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
@@ -718,27 +952,15 @@ HISTORICAL_GHOST_MIGRATIONS: frozenset[tuple[str, str]] = frozenset(
 )
 
 
-@enforce_types
-def migration_state(
-    out_dir: Path = CONSTANTS.DATA_DIR,
-    *,
-    record_replacements: bool = False,
-) -> tuple[list[str], list[str], dict[str, str]]:
-    """Cheaply compare migration files to django_migrations without invoking migrate."""
+@lru_cache(maxsize=1)
+def _migration_files(app_labels):
+    # A running process serves the build it imported, even when a different
+    # image has already upgraded the collection.
     from importlib import import_module
     from pkgutil import iter_modules
 
-    from django.apps import apps
-    from django.db import connection
     from django.db.migrations.loader import MigrationLoader
-    from django.db.migrations.recorder import MigrationRecorder
 
-    app_labels = {app_config.label for app_config in apps.get_app_configs()}
-    recorded = retry_sqlite_locks(
-        lambda: set(MigrationRecorder(connection).applied_migrations()),
-        label="checking applied migrations",
-    )
-    recorded = {(app, name) for app, name in recorded if app in app_labels}
     disk_names = set()
     for app_label in app_labels:
         module_name, explicit = MigrationLoader.migrations_module(app_label)
@@ -755,6 +977,59 @@ def migration_state(
         disk_names.update(
             (app_label, name) for _, name, is_package in iter_modules(module.__path__) if not is_package and name[0] not in "_~"
         )
+    return disk_names
+
+
+def migration_name(label: str) -> str:
+    """Expand an abbreviated PostgreSQL progress label when unambiguous."""
+    from django.apps import apps
+
+    app, _, number = label.partition(".")
+    if number.isdigit():
+        files = _migration_files(frozenset(config.label for config in apps.get_app_configs()))
+        names = [name for owner, name in files if owner == app and name.startswith(number + "_")]
+        if len(names) == 1:
+            return f"{app}.{names[0]}"
+    return label
+
+
+def _migration_history(*, serving=False, guard_write=False, wait=False):
+    """Return the history needing Django's replacement-aware graph, or None for an exact match."""
+    from django.apps import apps
+    from django.db import DatabaseError, connection
+    from django.db.migrations.recorder import MigrationRecorder
+
+    app_labels = frozenset(app_config.label for app_config in apps.get_app_configs())
+    if serving:
+        # A running server already has django_migrations. Read only the two
+        # columns we compare, without introspecting tables or retrying locks.
+        connection.ensure_connection()
+        reader = connection.connection
+        if connection.vendor == "sqlite" and reader.in_transaction and not connection.is_in_memory_db():
+            path = Path(connection.settings_dict["NAME"]).resolve()
+            info = path.stat()
+            reader = _migration_reader(path, os.getpid(), info.st_dev, info.st_ino)
+        with connection.wrap_database_errors, closing(reader.cursor()) as cursor:
+            # Send both statements in one round trip per write. They must
+            # remain separate statements so READ COMMITTED sees migrations
+            # that finished while the first statement waited for the lock.
+            history = "SELECT app, name FROM django_migrations"
+            if guard_write and connection.vendor == "postgresql":
+                lock = "pg_advisory_xact_lock_shared" if wait else "pg_try_advisory_xact_lock_shared"
+                cursor.execute(f"SELECT {lock}(hashtext('archivebox.migrate')); " + history, prepare=False)
+                if not wait and not cursor.fetchone()[0]:
+                    raise DatabaseError("Database migration in progress")
+                cursor.nextset()
+            else:
+                cursor.execute(history)
+            recorded = set(cursor.fetchall())
+    else:
+        recorded = retry_sqlite_locks(
+            lambda: set(MigrationRecorder(connection).applied_migrations()),
+            label="checking applied migrations",
+        )
+    recorded = {(app, name) for app, name in recorded if app in app_labels}
+    disk_names = _migration_files(app_labels)
 
     # The usual startup has every shipped migration recorded, including the
     # squash and its originals. Listing names proves no work is pending without
@@ -762,16 +1037,36 @@ def migration_state(
     # Any difference needs Django's full replacement-aware graph below: a new
     # squash, partial upgrade, removed original, or downgrade is never guessed.
     if disk_names <= recorded and recorded - disk_names <= HISTORICAL_GHOST_MIGRATIONS:
+        return None
+    return app_labels, recorded
+
+
+@enforce_types
+def migration_state(
+    out_dir: Path = CONSTANTS.DATA_DIR,
+    *,
+    record_replacements: bool = False,
+    serving: bool = False,
+    guard_write: bool = False,
+    wait: bool = False,
+) -> tuple[list[str], list[str], dict[str, str]]:
+    """Cheaply compare migration files to django_migrations without invoking migrate."""
+    from django.db import connection
+    from django.db.migrations.loader import MigrationLoader
+
+    history = _migration_history(serving=serving, guard_write=guard_write, wait=wait)
+    if history is None:
         return [], [], {}
+    app_labels, recorded = history
 
     # Django resolves replacements against the actual applied history: a fresh
     # collection uses the squash, a partial upgrade uses the originals, and a
     # completed original chain already satisfies its replacement. Comparing
     # filenames alone would repeatedly try to migrate healthy collections.
-    loader = retry_sqlite_locks(
-        lambda: MigrationLoader(connection, ignore_no_migrations=True),
-        label="checking applied migrations",
-    )
+    def load_graph():
+        return MigrationLoader(connection, ignore_no_migrations=True)
+
+    loader = load_graph() if serving else retry_sqlite_locks(load_graph, label="checking applied migrations")
     applied = set(loader.applied_migrations)
     disk_migrations: set[tuple[str, str]] = set()
     # Names that any current migration declares it ``replaces=``. Whether or
@@ -873,14 +1168,21 @@ def apply_migrations(
 ) -> list[str]:
     """Apply pending Django migrations"""
     from django.core.management import call_command
-    from django.core.management.commands.migrate import Command
-    from archivebox.misc.progress import migration_progress
 
+    # Every container starts with init. An exclusive lock, even for a no-op,
+    # interrupts peer uploads and turns the whole site read-only. Only skip
+    # when every migration (including replacement records) already matches.
+    # A peer in progress still owns the lock and we must recheck after it.
+    if not migration_in_progress() and _migration_history() is None:
+        return []
     with migration_lock(stdout=stderr or stdout):
         # A completed original chain still needs Django's replacement record.
         # Keep init's no-schema-work fast path, but finish that bookkeeping so
         # the next server start can compare filenames without loading the graph.
-        pending, _, _ = migration_state(out_dir=out_dir, record_replacements=True)
+        pending, missing, _ = migration_state(out_dir=out_dir, record_replacements=True)
+        # A newer node may have finished upgrading while this init waited.
+        if missing:
+            raise RuntimeError(f"Database upgraded by a newer ArchiveBox release: {missing[0]}")
         if not pending:
             return []
         if recorded := _record_label_only_migrations():
@@ -890,27 +1192,7 @@ def apply_migrations(
         # Do not replay a whole migration run on an arbitrary lock error.
         # Django records completed migrations; the next explicit run resumes.
 
-        with migration_progress("Applying migrations", database=True) as progress:
-
-            class Migrate(Command):
-                def migration_progress_callback(self, action, migration=None, fake=False):
-                    if action == "apply_start" and migration is not None:
-                        progress.read = None
-                        progress.migration = True
-                        progress.reset(f"{migration.app_label}.{migration.name.split('_')[0]}")
-                    elif action == "apply_success" and progress.read and progress.live:
-                        with suppress(Exception):
-                            progress.live.refresh()
-                    super().migration_progress_callback(action, migration, fake)
-
-            call_command(
-                Migrate(),
-                interactive=False,
-                database="default",
-                stdout=output,
-                stderr=stderr,
-                verbosity=0 if progress.live else verbosity,
-            )
+        call_command("migrate", interactive=False, database="default", stdout=output, stderr=stderr, verbosity=verbosity)
         if isinstance(output, StringIO):
             return [line.strip() for line in output.getvalue().splitlines() if line.strip()]
         return []

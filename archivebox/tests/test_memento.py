@@ -112,7 +112,7 @@ def test_card_reads_current_result_and_owner_without_selecting_other_capture_dat
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("viewer", ["anonymous", "member", "staff"])
+@pytest.mark.parametrize("viewer", ["anonymous", "member", "staff", "shared_staff"])
 @pytest.mark.parametrize("current", [0, 2])
 def test_capture_discovery_permissions(client, captures, django_user_model, viewer, current):
     hidden_owner = django_user_model.objects.create_user(username="hidden-capture-owner", password="testpassword")
@@ -120,11 +120,14 @@ def test_capture_discovery_permissions(client, captures, django_user_model, view
         snapshot.crawl.created_by = hidden_owner
         snapshot.crawl.save(update_fields=["created_by"])
     if viewer != "anonymous":
-        user = django_user_model.objects.create_user(username="capture-viewer", password="testpassword", is_staff=viewer == "staff")
+        user = django_user_model.objects.create_user(username="capture-viewer", password="testpassword", is_staff=viewer.endswith("staff"))
+        if viewer == "shared_staff":
+            for snapshot in captures[2:]:
+                snapshot.shared_with.add(user)
         assert client.login(username=user.username, password="testpassword")
 
     path = urlsplit(capture_url(captures[current])).path
-    visible = captures if viewer == "staff" else captures[:2]
+    visible = captures if viewer == "shared_staff" else captures[:2]
     for suffix in ("", "?format=link"):
         response = client.get(path + suffix, HTTP_HOST="admin.archivebox.localhost:5797")
         assert response.status_code == 200
@@ -137,7 +140,7 @@ def test_capture_discovery_permissions(client, captures, django_user_model, view
             # Both formats link to the explicitly opened capture itself.
             expected = snapshot in visible or snapshot == captures[current]
             assert (str(snapshot.id) in body) == expected
-        if viewer != "staff" and current == 0:
+        if viewer != "shared_staff" and current == 0:
             assert hidden_owner.username not in body
 
 
@@ -515,6 +518,20 @@ def test_memento_range_and_conditional_responses(client, captures):
     assert response["Memento-Datetime"] == http_date(snapshot.downloaded_at.timestamp())
     assert 'rel="original"' in response["Link"]
 
+    # A newer result can republish this exact path after the seal. The old
+    # validator must then miss even if the mtime still rounds to the same second.
+    result = snapshot.archiveresult_set.get(plugin="singlefile")
+    replacement = content + b"<!-- recaptured -->"
+    (snapshot.output_dir / path).write_bytes(replacement)
+    result.output_files = {"singlefile.html": {"size": len(replacement)}}
+    result.save(update_fields=["output_files", "modified_at"])
+    response = fetch(client, url, HTTP_IF_NONE_MATCH=f'"{validator}"', HTTP_IF_MODIFIED_SINCE=http_date())
+    assert response.status_code == 200
+    assert response["ETag"] != f'"{validator}"'
+    assert b"".join(response.streaming_content) == replacement
+    response = fetch(client, url, HTTP_IF_NONE_MATCH=response["ETag"])
+    assert response.status_code == 304
+
 
 @pytest.mark.django_db(transaction=True)
 def test_raw_output_enclosures_only_resolve_archive_paths(client, captures, archive_files):
@@ -566,7 +583,7 @@ def test_raw_output_enclosures_only_resolve_archive_paths(client, captures, arch
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("viewer", ["anonymous", "member", "staff", "inactive_staff"])
+@pytest.mark.parametrize("viewer", ["anonymous", "member", "staff", "shared_staff", "inactive_staff"])
 def test_timegate_bounded_projection_preserves_ties_and_permissions(admin_user, django_user_model, viewer):
     from django.contrib.auth.models import AnonymousUser
     from django.test import RequestFactory
@@ -574,7 +591,7 @@ def test_timegate_bounded_projection_preserves_ties_and_permissions(admin_user, 
     from archivebox.memento.views import _links, timegate_response
     from django.http import Http404
 
-    url = "https://memento.example.invalid/ties"
+    url = "https://www.freebsd.org/ties"
     dt = datetime(2026, 1, 1, tzinfo=UTC)
     crawls = [Crawl(created_by=admin_user, urls=url, config={"HEAVY": "x" * 10000}) for _ in range(8)]
     Crawl.objects.bulk_create(crawls)
@@ -598,7 +615,10 @@ def test_timegate_bounded_projection_preserves_ties_and_permissions(admin_user, 
         if viewer == "anonymous"
         else django_user_model.objects.create_user(username=viewer, is_staff=viewer.endswith("staff"), is_active=viewer != "inactive_staff")
     )
-    visible = sorted(rows if viewer == "staff" else rows[:4], key=lambda x: (x.downloaded_at, x.id))
+    if viewer == "shared_staff":
+        for snapshot in rows[4:]:
+            snapshot.shared_with.add(request.user)
+    visible = sorted(rows if viewer == "shared_staff" else rows[:4], key=lambda x: (x.downloaded_at, x.id))
     for seconds in [None, -10, 0, 5, 10, 15, 25, 35]:
         user = request.user
         headers = {} if seconds is None else {"HTTP_ACCEPT_DATETIME": http_date((dt + timedelta(seconds=seconds)).timestamp())}

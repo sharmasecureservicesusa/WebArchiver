@@ -26,6 +26,8 @@ from __future__ import annotations
 import json
 from collections import Counter
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
+from functools import lru_cache
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any
 
@@ -196,14 +198,21 @@ class _HasSavedOutput(Func):
         return self._sql(compiler, "jsonb_each", "jsonb_typeof(files.value) = 'object'")
 
 
-def snapshot_output_files(snapshots, *, filetype=None, succeeded_only=False):
+def snapshot_output_files(snapshots, *, filetype=None, plugins=None, succeeded_only=False):
     """Batch saved output metadata for the authorized page, in display order."""
-    from archivebox.search.language import MatchingOutputFiles
+    from archivebox.search.language import MatchingOutputFiles, filter_output_plugins
 
     snapshots = list(snapshots)
     files = {snapshot.pk: {} for snapshot in snapshots}
     manifest = MatchingOutputFiles(filetype) if filetype else "output_files"
     results = ArchiveResult.objects.filter(snapshot_id__in=files).order_by()
+    results = filter_output_plugins(results, filetype)
+    if connection.vendor == "postgresql":
+        # A left-over empty manifest has no files to project. Avoid running
+        # jsonb_each or transferring a null aggregate per attempted plugin.
+        results = results.exclude(output_files={})
+    if plugins is not None:
+        results = results.filter(plugin__in=plugins)
     if succeeded_only:
         results = results.filter(status=ArchiveResult.StatusChoices.SUCCEEDED)
     for snapshot_id, plugin, outputs in results.values_list("snapshot_id", "plugin", manifest):
@@ -222,6 +231,94 @@ def snapshot_output_files(snapshots, *, filetype=None, succeeded_only=False):
     return [(snapshot, files[snapshot.pk]) for snapshot in snapshots]
 
 
+@lru_cache(maxsize=1)
+def _preview_metadata_readers():
+    from archivebox.plugins.discovery import get_plugin_presentation_modules
+
+    # Like the other presentation hooks, a reader is trusted plugin code.
+    # A snapshot can supply data but cannot select an arbitrary module or file.
+    return tuple(
+        (pattern, reader)
+        for module in get_plugin_presentation_modules()
+        for pattern, reader in getattr(module, "snapshot_preview_metadata", {}).items()
+    )
+
+
+def preview_metadata_reader(plugin, name):
+    path = f"{plugin}/{name}"
+    return next((read for pattern, read in _preview_metadata_readers() if fnmatchcase(path, pattern)), None)
+
+
+def is_preview_metadata(plugin, name):
+    # Only these producers supply JSON for cards. Keep arbitrary captured
+    # responses off the authenticated admin origin.
+    return (
+        (plugin in ("ytdlp", "podcast_archiver") and name.endswith(".info.json"))
+        or (plugin == "citationgraph" and name == "works.json")
+        or (plugin == "seo" and name in ("seo.json", "jsonld.json"))
+        or preview_metadata_reader(plugin, name) is not None
+    )
+
+
+def snapshot_related_files(snapshots, plugins, context, *, media=False):
+    """Batch links to saved artwork and metadata without reading the archive."""
+    from django.urls import reverse
+
+    from archivebox.plugins.cards import file_references
+
+    related = {}
+    for snapshot, files in snapshot_output_files(snapshots, plugins=plugins, succeeded_only=True):
+        urls = related[snapshot.pk] = {}
+        for file in file_references(snapshot, files, context):
+            path = file["path"]
+            plugin, _, name = path.partition("/")
+            if plugin not in plugins or not name:
+                continue
+            if is_preview_metadata(plugin, name):
+                query = {"metadata": 1}
+            elif media and file["mimetype"].startswith(("image/", "video/", "audio/")):
+                # Play original media on the isolated snapshot origin, including
+                # range requests. Only data previews need the admin origin.
+                urls[path] = file["raw_url"]
+                continue
+            elif file["mimetype"].startswith("image/"):
+                query = {"thumbnail": 1}
+            else:
+                continue
+            # Admin previews are immutable, even after a recapture replaces
+            # a sidecar at the same path.
+            if snapshot.modified_at:
+                query["v"] = int(snapshot.modified_at.timestamp() * 1000)
+            urls[path] = reverse("admin:core_snapshot_preview", args=(snapshot.pk, plugin, name), query=query)
+    return related
+
+
+def snapshot_articles(snapshots):
+    """Choose one reader card per snapshot in detail stack order."""
+    from archivebox.plugins.output_groups import output_plugin_order
+    from archivebox.search.language import article_results
+
+    # Reuse the search predicate even when the user edits the default query.
+    # Fetch only article providers, never the potentially large web manifests.
+    results = (
+        article_results()
+        .filter(snapshot_id__in=[obj.pk for obj in snapshots])
+        .only(
+            "snapshot_id",
+            "plugin",
+            "output_size",
+            "output_files",
+            "output_str",
+        )
+    )
+    selected = {}
+    for result in results.order_by():
+        key = (output_plugin_order(result.plugin).sort_key(result.output_size), result.pk)
+        if result.snapshot_id not in selected or key < selected[result.snapshot_id][0]:
+            selected[result.snapshot_id] = (key, result)
+    return {pk: result for pk, (_, result) in selected.items()}
+
+
 def favicon_results():
     """Fetch only the archived outputs eligible to be favicons."""
     return (
@@ -231,7 +328,7 @@ def favicon_results():
     )
 
 
-def snapshot_favicon_data(snapshot_id, results, *, request):
+def snapshot_favicon_paths(results):
     icon_plugins = get_snapshot_role_names("list_icon")
     paths = {}
     for result in results:
@@ -245,7 +342,11 @@ def snapshot_favicon_data(snapshot_id, results, *, request):
             paths[output_path] = None
     # Different hooks can describe the same saved icon. On an image error,
     # trying that same path again adds a request, not another candidate.
-    urls = [build_snapshot_url(str(snapshot_id), path, request=request) for path in paths]
+    return paths
+
+
+def snapshot_favicon_data(snapshot_id, results, *, request):
+    urls = [build_snapshot_url(str(snapshot_id), path, request=request) for path in snapshot_favicon_paths(results)]
     return {"url": urls[0], "fallbacks": ",".join(urls[1:])} if urls else None
 
 
@@ -267,6 +368,7 @@ class ListResult:
     # Undecoded JSON for link resolution and multi-hook size deduplication.
     output_files_json: str | None = None
     has_saved_output: int | bool | None = None
+    hook_name: str = ""
     _embed_path: Any = _UNRESOLVED
     _output_files: dict[str, dict[str, Any]] | None = None
     _retain_output_files: bool = True
@@ -310,7 +412,10 @@ class SnapshotListResults:
 
     @property
     def status_counts(self) -> Counter[str]:
-        return Counter(result.status for result in self.results)
+        # UUIDv7 order puts a later report last. Count the current status
+        # once per hook even when it saved several independently usable files.
+        latest = {(r.plugin, r.hook_name): r.status for r in self.results}
+        return Counter(latest.values())
 
     @property
     def output_sizes(self) -> dict[str, int]:
@@ -487,6 +592,7 @@ def load_snapshot_list_results(
                 output_field=IntegerField(),
             ),
         )
+    columns = (*columns, "hook_name")
     if connection.vendor == "sqlite":
         # sqlite3 releases/reacquires the GIL for every fetched row. A page
         # with thousands of hooks is cheap alone but stalls concurrent request
@@ -514,7 +620,7 @@ def load_snapshot_list_results(
         batches = ((row[0].replace("-", ""), (row[1:],)) for row in rows)
     for snapshot_id, batch in batches:
         summary = summaries[snapshot_id]
-        for result_id, plugin, status, output_size, output_str, output_files_json, has_saved_output in batch:
+        for result_id, plugin, status, output_size, output_str, output_files_json, has_saved_output, hook_name in batch:
             if not plugin:
                 summary.unnamed_status_counts[status] += 1
                 continue
@@ -529,6 +635,7 @@ def load_snapshot_list_results(
                     output_str,
                     output_files_json,
                     has_saved_output,
+                    hook_name,
                 ),
             )
 
@@ -540,7 +647,7 @@ def load_snapshot_list_results(
             # Only siblings reuse the parsed map to deduplicate shared files.
             result._retain_output_files = plugin_counts[result.plugin] > 1
         if images_only:
-            summary.thumbnail_image_paths = tuple(snapshot_thumbnail_image_paths(summary.results, screenshots_only=True))
+            summary.thumbnail_image_paths = tuple(snapshot_thumbnail_image_paths(reversed(summary.results), screenshots_only=True))
         elif (card_row := snapshot_thumbnail_result(summary.results)) is not None:
             summary.thumbnail_result = _archive_result_from_row(card_row)
             # Card URLs may read result.snapshot; share the page's loaded parent.

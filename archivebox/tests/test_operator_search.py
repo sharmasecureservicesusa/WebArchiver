@@ -55,6 +55,55 @@ def test_operator_membership(crawl):
     assert not SnapshotSearch(scope, "meta:LabNote", public=True).queryset().exists()
 
 
+def test_plugin_scoped_search(crawl):
+    from django.core.exceptions import ValidationError
+    from archivebox.core.smart_folders import RuleQuery
+    from archivebox.search.language import sql_predicate_cost
+
+    row = Snapshot.objects.create(crawl=crawl, url="https://feeds.npr.org/510282/podcast.xml")
+    other = Snapshot.objects.create(crawl=crawl, url="https://feeds.npr.org/510019/podcast.xml")
+    for snapshot in (row, other):
+        ArchiveResult.objects.create(snapshot=snapshot, plugin="wget", status="succeeded", output_size=80_000_000)
+        ArchiveResult.objects.create(
+            snapshot=snapshot,
+            plugin="ytdlp",
+            hook_name="on_Snapshot__31_ytdlp.finite.bg",
+            status="succeeded",
+            output_size=70_000_000 if snapshot == row else 100,
+            output_str="NPR Music" if snapshot == row else "Planet Money",
+            output_files={"music.mp3": {"size": 70_000_000}} if snapshot == row else {},
+            output_json={"status": 200 if snapshot == row else 429},
+        )
+    ArchiveResult.objects.create(snapshot=other, plugin="ytdlp", hook_name="on_Snapshot__32_audio", status="failed", output_size=90_000_000)
+    scope = Snapshot.objects.filter(crawl=crawl)
+    size = "archiveresult__ytdlp__output_size__gt:10MB"
+    search = SnapshotSearch(scope, size, streaming=True)
+    assert sql_predicate_cost(search.complete_sql_predicate)[:2] == (0, 1)
+    assert search.tree in search.indexed_evidence
+    assert set(search.stream()) == {row.pk, other.pk}
+    assert list(SnapshotSearch(scope, f"{size} AND ~archiveresult__ytdlp__status__exact:failed").stream()) == [row.pk]
+    for query in (
+        "archiveresult__ytdlp__succeeded__output_size__gt:60MB",
+        "archiveresult__ytdlp__on_snapshot__31_ytdlp.finite.bg__output_size__gte:70MB",
+        "archiveresult__ytdlp__output_str__icontains:music",
+        'archiveresult__ytdlp__output_str__iregex:"^npr music$"',
+        "archiveresult__ytdlp__output_files__has_key:music.mp3",
+        "archiveresult__ytdlp__output_json__status__regex:^200$",
+    ):
+        search = SnapshotSearch(scope, query, streaming=True)
+        if "regex:" in query or "has_key:" in query:
+            assert sql_predicate_cost(search.complete_sql_predicate)[0] > 0, query
+        assert list(search.stream()) == [row.pk], query
+        assert list(scope.filter(RuleQuery().compile({"query": query}))) == [row], query
+        with pytest.raises(ValueError):
+            SnapshotSearch(scope, query, public=True)
+    assert not SnapshotSearch(scope, "archiveresult__wget__output_str__icontains:music").queryset().exists()
+    with pytest.raises(ValidationError):
+        SnapshotSearch(scope, "archiveresult__wget__unknown__gt:1")
+    with pytest.raises(ValueError):
+        SnapshotSearch(scope, "title__iregex:news", public=True)
+
+
 def test_manifest_search_checks_each_required_plugin_once(crawl):
     from django.db import connection
 
@@ -162,8 +211,61 @@ def test_filetype_matches_literal_substrings_of_the_final_extension(crawl):
             assert list(SnapshotSearch(scope, query).stream()) == [report.pk], query
 
 
+def test_filetype_article_requires_html_and_substantial_text_from_one_successful_extractor(crawl, django_assert_num_queries):
+    from archivebox.core.list_results_util import snapshot_articles
+    from archivebox.plugins.discovery import get_plugin_catalog
+
+    both = Snapshot.objects.create(crawl=crawl, url="https://www.w3.org/TR/WCAG22/")
+    fallback = Snapshot.objects.create(crawl=crawl, url="https://www.w3.org/TR/WCAG21/")
+    other = Snapshot.objects.create(crawl=crawl, url="https://www.w3.org/TR/WCAG20/")
+    failed = Snapshot.objects.create(crawl=crawl, url="https://www.w3.org/TR/WCAG10/")
+    wiki = Snapshot.objects.create(crawl=crawl, url="https://en.wikipedia.org/wiki/Web_archiving")
+    ArchiveResult.objects.create(
+        snapshot=wiki,
+        plugin="mediawiki",
+        status="succeeded",
+        output_str="mediawiki/mediawiki.json",
+        output_files={"mediawiki.json": {"size": 2200}, "content.html": {"size": 2010}, "content.txt": {"size": 1500}},
+    )
+    for snapshot, plugin, status, html, text in (
+        (both, "defuddle", "succeeded", 9000, 5200),
+        (both, "readability", "succeeded", 3000, 500),
+        (fallback, "readability", "succeeded", 9000, 25),
+        (fallback, "defuddle", "succeeded", 3100, 1200),
+        (other, "readability", "succeeded", 0, 1000),
+        (other, "defuddle", "succeeded", 8800, 499),
+        (other, "mercury", "succeeded", 8800, 4000),
+        (failed, "readability", "failed", 8800, 4000),
+        (failed, "defuddle", "succeeded", 8800, None),
+    ):
+        ArchiveResult.objects.create(
+            snapshot=snapshot,
+            plugin=plugin,
+            status=status,
+            output_str=f"{plugin}/content.html",
+            output_files={"content.html": {"size": html}, "content.txt": {"size": text}},
+        )
+    scope = Snapshot.objects.filter(pk__in=[both.pk, fallback.pk, other.pk, failed.pk, wiki.pk])
+    # An archive may contain results from a provider that isn't installed.
+    # Its files alone cannot make it a selectable article renderer.
+    readers = {both.pk: "readability/content.html", fallback.pk: "defuddle/content.html"}
+    rejected = {other.pk, failed.pk}
+    if "mediawiki" in get_plugin_catalog():
+        readers[wiki.pk] = "mediawiki/mediawiki.json"
+    else:
+        rejected.add(wiki.pk)
+    for query, expected in (("filetype:article", set(readers)), ("~filetype:article", rejected)):
+        search = SnapshotSearch(scope, query)
+        assert set(search.queryset().values_list("pk", flat=True)) == expected
+        assert set(search.stream()) == expected
+    with django_assert_num_queries(1):
+        articles = snapshot_articles([both, fallback, other, failed, wiki])
+        assert {pk: result.embed_path() for pk, result in articles.items()} == readers
+
+
 def test_filetype_video_matches_video_outputs_across_plugins(crawl, django_assert_num_queries):
     from archivebox.core.list_results_util import snapshot_output_files
+    from archivebox.plugins.cards import file_references
 
     movie = Snapshot.objects.create(crawl=crawl, url="https://media.w3.org/2010/05/bunny/trailer.mp4")
     clip = Snapshot.objects.create(crawl=crawl, url="https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.webm")
@@ -197,6 +299,13 @@ def test_filetype_video_matches_video_outputs_across_plugins(crawl, django_asser
             (movie, {"wget/trailer.MP4": {"size": 120}, "staticfile/copy.mov": {"size": 40}}),
             (other, {}),
         ]
+
+    # A single-card preview must pick the same first playable file as the
+    # complete viewer, including the path tie-break on equal byte sizes.
+    clips = {"z.mp4": {"size": "120"}, "a #1.webm": {"size": 120}, "../outside.mov": {"size": 999}, "empty.mp4": {"size": 0}}
+    preview = list(file_references(movie, clips, {}, largest_only=True))
+    assert preview == sorted(file_references(movie, clips, {}), key=lambda item: (-item["size"], item["path"]))[:1]
+    assert preview[0]["url"].endswith("a%20%231.webm")
 
 
 def test_nested_sql_predicates_keep_membership_across_operand_orders(crawl):
@@ -322,7 +431,7 @@ def test_folder_search_uses_tree_membership_and_public_picker(client, crawl):
     Machine.from_json({"config": {"PUBLIC_INDEX": True}})
     parent = Folder.objects.create(name="Papers")
     child = Folder.objects.create(name="Some folder name", parent=parent)
-    hidden = Folder.objects.create(name="Private research")
+    hidden = Folder.objects.create(name="Private research", permissions="private")
     row = Snapshot.objects.create(
         crawl=crawl,
         folder=child,
@@ -361,3 +470,95 @@ def test_hostname_page_probes_only_the_selected_rows(crawl):
     if connection.vendor == "sqlite":
         assert queries
         assert all("SELECT DISTINCT" not in statement["sql"] for statement in queries)
+
+
+def test_podcast_links_and_episode_numbers_in_audio_views(crawl):
+    from archivebox.core.list_results_util import snapshot_output_files
+
+    captures = (
+        (
+            "https://overcast.fm/+pyUEFYNOc",
+            "Impartiality — Connection Course Series #3 — The Art of Accomplishment — Overcast",
+            "Impartiality.mp3",
+        ),
+        ("https://selfhosted.show/30", "Self-Hosted 30: Automation Entropy Factor", "Automation_Entropy_Factor.mp3"),
+        ("https://www.thisamericanlife.org/513/129-cars", "Episode #513: 129 Cars", "129_Cars.mp3"),
+        ("https://www.thisamericanlife.org/", "This American Life", "Ep._513_-_129_Cars.mp3"),
+    )
+    snapshots = []
+    for url, title, filename in captures:
+        snapshot = Snapshot.objects.create(crawl=crawl, url=url, title=title)
+        ArchiveResult.objects.create(snapshot=snapshot, plugin="ytdlp", status="succeeded", output_files={filename: {"size": 500000}})
+        snapshots.append(snapshot)
+    scope = Snapshot.objects.filter(pk__in=[obj.pk for obj in snapshots])
+    assert set(SnapshotSearch(scope, "filetype:podcast").stream()) == {obj.pk for obj in snapshots}
+    assert not SnapshotSearch(scope, "filetype:music").queryset().exists()
+    assert [list(files) for _, files in snapshot_output_files(snapshots, filetype="podcast")] == [
+        [f"ytdlp/{name}"] for _, _, name in captures
+    ]
+
+
+def test_saved_audio_and_papers_match_the_same_files_in_search_and_views(crawl):
+    from archivebox.core.list_results_util import snapshot_output_files
+
+    def saved(url, plugin, files):
+        snapshot = Snapshot.objects.create(crawl=crawl, url=url)
+        ArchiveResult.objects.create(snapshot=snapshot, plugin=plugin, output_files=files, status="succeeded")
+        return snapshot
+
+    audio = {"size": 117804218, "mimetype": "audio/mpeg"}
+    mix = saved("https://datashat.net/music_for_programming_80-nicolas_tilly.mp3", "ytdlp", {"mix.mp3": audio})
+    song = saved("https://open.spotify.com/track/5CQ30WqJwcep0pYcV4AMNc", "ytdlp", {"Podcast.mp3": audio})
+    episode = saved("https://open.spotify.com/episode/0t3NFoql3jFVlFW5iTWfIN", "ytdlp", {"audio": audio})
+    feed = saved("https://feeds.npr.org/510289/podcast.xml", "podcast_archiver", {"episodes/Planet Money/show.mp3": audio})
+    playlist = saved(
+        "https://music.youtube.com/",
+        "ytdlp",
+        {"Podcast episode 1.m4a": audio, "song.flac": audio, "intro.mp3": {"size": 150000}},
+    )
+    paper = saved("https://arxiv.org/pdf/1706.03762", "papersdl", {"first.PDF": {"size": 45}, "second": {"mimetype": "application/pdf"}})
+    other = saved("https://www.w3.org/", "pdf", {"output.pdf": {"size": 1234}})
+    ArchiveResult.objects.create(
+        snapshot=other,
+        plugin="ytdlp",
+        status="succeeded",
+        output_files={"tiny.mp3": {"size": 3}, "cover.jpg": {"size": 800000}},
+    )
+    ArchiveResult.objects.create(
+        snapshot=other,
+        plugin="wget",
+        status="succeeded",
+        output_files={"song.mp3": audio, "error.pdf": {"mimetype": "text/html"}},
+    )
+    snapshots = [mix, song, episode, feed, playlist, paper, other]
+    scope = Snapshot.objects.filter(pk__in=[obj.pk for obj in snapshots])
+    for kind, expected in (
+        ("music", {mix: {"ytdlp/mix.mp3"}, song: {"ytdlp/Podcast.mp3"}, playlist: {"ytdlp/song.flac"}}),
+        (
+            "podcast",
+            {
+                episode: {"ytdlp/audio"},
+                feed: {"podcast_archiver/episodes/Planet Money/show.mp3"},
+                playlist: {"ytdlp/Podcast episode 1.m4a"},
+            },
+        ),
+        ("paper", {paper: {"papersdl/first.PDF", "papersdl/second"}}),
+    ):
+        search = SnapshotSearch(scope, f"filetype:{kind}")
+        assert set(search.stream()) == {obj.pk for obj in expected}
+        assert set(search.queryset()) == set(expected)
+        assert {obj: set(files) for obj, files in snapshot_output_files(snapshots, filetype=kind) if files} == expected
+
+    # Feed episodes can be much smaller than songs or DJ sets. The Podcasts
+    # preset should accept both sources without using size as a proxy.
+    short = saved("https://feeds.npr.org/510325/podcast.xml", "podcast_archiver", {"episodes/short.mp3": {"size": 10219572}})
+    # Plugin success alone must not match if only the episode metadata remains.
+    metadata_only = saved(
+        "https://feeds.npr.org/510298/podcast.xml",
+        "podcast_archiver",
+        {"episodes/show.info.json": {"mimetype": "application/json"}},
+    )
+    scope = Snapshot.objects.filter(pk__in=[obj.pk for obj in [*snapshots, short, metadata_only]])
+    podcasts = SnapshotSearch(scope, "filetype:podcast")
+    assert set(podcasts.queryset()) == {episode, feed, playlist, short}
+    assert set(podcasts.stream()) == {episode.pk, feed.pk, playlist.pk, short.pk}

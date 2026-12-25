@@ -33,14 +33,47 @@ def _run_savepagenow_script(
         from django.test import Client
         from archivebox.core.models import Snapshot
 
-        client = Client()
+        client = Client(enforce_csrf_checks=True)
         if {login!r}:
-            user = get_user_model().objects.create_user(username='tester', password='pw')
+            from django.contrib.auth.models import Permission
+            user = get_user_model().objects.create_user(username='tester', password='pw', is_staff=True)
+            user.user_permissions.add(Permission.objects.get(content_type__app_label='crawls', codename='add_crawl'))
             client.force_login(user)
+
+        if {public_add_view!r} and not {login!r}:
+            from archivebox.crawls.models import Crawl
+
+            # The replay host redirects to staff sign-in without starting a capture.
+            for blocked in ("https://github.com/login", "https://mail.google.com/mail/u/0/"):
+                denied = client.get('/web/' + blocked, HTTP_HOST={host!r}, secure=False,
+                    HTTP_SEC_FETCH_SITE='none', HTTP_SEC_FETCH_MODE='navigate', HTTP_SEC_FETCH_DEST='document', HTTP_SEC_FETCH_USER='?1')
+                assert denied.status_code == 302, (blocked, denied.status_code)
+            assert not Crawl.objects.exists() and not Snapshot.objects.exists()
 
         target_url = {request_url!r}
 
-        resp = client.get('/web/' + target_url, HTTP_HOST={host!r})
+        resp = client.get('/web/' + target_url, HTTP_HOST={host!r}, secure=False,
+            HTTP_SEC_FETCH_SITE='none', HTTP_SEC_FETCH_MODE='navigate', HTTP_SEC_FETCH_DEST='document', HTTP_SEC_FETCH_USER='?1')
+        if not {login!r}:
+            assert resp.status_code == 302
+            assert resp["Location"].startswith("http://{ADMIN_HOST}/web/")
+            assert not Crawl.objects.exists() and not Snapshot.objects.exists()
+            raise SystemExit(0)
+        if {login!r}:
+            from lxml.html import fromstring
+            from archivebox.crawls.models import Crawl
+            assert resp.status_code == 200, resp.status_code
+            assert not Crawl.objects.exists() and not Snapshot.objects.exists()
+            form = fromstring(resp.content).forms[0]
+            assert form.action == '/add/'
+            assert form.fields['savepagenow'] == {expected_url!r}
+            # The former success fixture ends in "-auth", which is intentionally
+            # excluded by Login & logout even for signed-in Anonymous captures.
+            blocked = dict(form.form_values())
+            blocked['savepagenow'] = 'https://example.com/savepagenow-auth'
+            assert client.post(form.action, blocked, HTTP_HOST={host!r}, secure=False).status_code == 403
+            assert not Crawl.objects.exists() and not Snapshot.objects.exists()
+            resp = client.post(form.action, dict(form.form_values()), HTTP_HOST={host!r}, secure=False)
         assert resp.status_code == 302, resp.status_code
 
         snapshot = Snapshot.objects.filter(url={expected_url!r}).order_by('-created_at').first()
@@ -53,6 +86,8 @@ def _run_savepagenow_script(
                     Snapshot.objects.count(),
                 )
             )
+        assert snapshot.crawl.persona.name == 'Anonymous'
+        assert snapshot.permissions == 'public'
         assert resp['Location'] == f"http://web.archivebox.localhost:5797/{{snapshot.url_path}}", resp['Location']
 
         resp2 = client.get('/web/' + target_url, HTTP_HOST={host!r})
@@ -90,7 +125,7 @@ def _run_savepagenow_not_found_script(initialized_archive: Path, request_url: st
         from django.test import Client
         from archivebox.core.models import Snapshot
 
-        client = Client()
+        client = Client(enforce_csrf_checks=True)
         target_url = {request_url!r}
 
         resp = client.get('/web/' + target_url, HTTP_HOST='web.archivebox.localhost:5797')
@@ -140,7 +175,7 @@ def _run_onedomain_api_archive_script(initialized_archive: Path, request_url: st
         assert seen['config'].SERVER_SECURITY_MODE == 'safe-onedomain-nojsreplay'
         assert seen['config'].USES_SUBDOMAIN_ROUTING is False
 
-        client = Client()
+        client = Client(enforce_csrf_checks=True)
         target_url = {request_url!r}
 
         api_resp = client.get('/api/archive/' + target_url, HTTP_HOST='digestbox.io', secure=True)
@@ -149,10 +184,15 @@ def _run_onedomain_api_archive_script(initialized_archive: Path, request_url: st
         assert api_resp['Location'] == expected_web_url, api_resp['Location']
 
         web_resp = client.get('/web/' + target_url, HTTP_HOST='digestbox.io', secure=True)
-        assert web_resp.status_code == 302, web_resp.status_code
+        from lxml.html import fromstring
+        assert web_resp.status_code == 200, web_resp.status_code
+        guest = fromstring(web_resp.content).forms[0]
+        login_resp = client.post('/web/' + target_url, {{**dict(guest.form_values()), 'save_as': 'default'}},
+                                 HTTP_HOST='digestbox.io', secure=True, HTTP_ORIGIN='https://digestbox.io')
+        assert login_resp.status_code == 302, login_resp.status_code
         expected_login_url = 'https://digestbox.io/admin/login/?next=/web/' + target_url
-        assert web_resp['Location'] == expected_login_url, web_resp['Location']
-        assert web_resp['Location'] != expected_web_url
+        assert login_resp['Location'] == expected_login_url, login_resp['Location']
+        assert login_resp['Location'] != expected_web_url
         assert Snapshot.objects.count() == 0
 
         user = get_user_model().objects.create_superuser(username='tester', password='pw')
@@ -181,10 +221,27 @@ def _run_onedomain_api_archive_script(initialized_archive: Path, request_url: st
         assert tag_resp.json()['success'] is True
 
         client.force_login(user)
-        auth_resp = client.get('/web/' + target_url, HTTP_HOST='digestbox.io', secure=True)
+        auth_resp = client.get('/web/' + target_url, HTTP_HOST='digestbox.io', secure=True,
+            HTTP_SEC_FETCH_SITE='none', HTTP_SEC_FETCH_MODE='navigate', HTTP_SEC_FETCH_DEST='document', HTTP_SEC_FETCH_USER='?1')
+        from lxml.html import fromstring
+        from archivebox.crawls.models import Crawl
+        assert auth_resp.status_code == 200, auth_resp.status_code
+        assert not Crawl.objects.exists() and not Snapshot.objects.exists()
+        form = fromstring(auth_resp.content).forms[0]
+        assert form.action == '/add/'
+        assert form.fields['savepagenow'] == target_url
+        assert b'requestSubmit' not in auth_resp.content
+        assert form.xpath('.//button[@autofocus]/@value') == ['anonymous']
+        assert form.xpath('.//button[@value="default"]')
+        clicked = {{**dict(form.form_values()), 'save_as': 'default'}}
+        assert client.post(form.action, clicked, HTTP_HOST='digestbox.io', secure=True, HTTP_ORIGIN='https://other.example').status_code == 403
+        assert not Crawl.objects.exists() and not Snapshot.objects.exists()
+        auth_resp = client.post(form.action, clicked, HTTP_HOST='digestbox.io', secure=True, HTTP_ORIGIN='https://digestbox.io')
         assert auth_resp.status_code == 302, auth_resp.status_code
         snapshot = Snapshot.objects.filter(url=target_url).order_by('-created_at').first()
         assert snapshot is not None
+        assert snapshot.crawl.persona.name == 'Default'
+        assert snapshot.crawl.created_by == user
         assert auth_resp['Location'] == f"https://digestbox.io/{{snapshot.url_path}}", auth_resp['Location']
         """,
     )
@@ -220,8 +277,10 @@ def _run_savepagenow_via_web_host_redirect_script(initialized_archive: Path, req
         from django.contrib.auth import get_user_model
         from archivebox.core.models import Snapshot
 
-        client = Client()
-        user = get_user_model().objects.create_user(username='tester', password='pw')
+        client = Client(enforce_csrf_checks=True)
+        from django.contrib.auth.models import Permission
+        user = get_user_model().objects.create_user(username='tester', password='pw', is_staff=True)
+        user.user_permissions.add(Permission.objects.get(content_type__app_label='crawls', codename='add_crawl'))
         client.force_login(user)
 
         target_url = {request_url!r}
@@ -230,11 +289,21 @@ def _run_savepagenow_via_web_host_redirect_script(initialized_archive: Path, req
         assert resp.status_code == 302, resp.status_code
         assert resp['Location'] == f'http://{ADMIN_HOST}/web/' + target_url
 
-        resp2 = client.get('/web/' + target_url, HTTP_HOST={ADMIN_HOST!r})
+        resp2 = client.get('/web/' + target_url, HTTP_HOST={ADMIN_HOST!r}, secure=False,
+            HTTP_SEC_FETCH_SITE='none', HTTP_SEC_FETCH_MODE='navigate', HTTP_SEC_FETCH_DEST='document', HTTP_SEC_FETCH_USER='?1')
+        from lxml.html import fromstring
+        from archivebox.crawls.models import Crawl
+        assert resp2.status_code == 200, resp2.status_code
+        assert not Crawl.objects.exists() and not Snapshot.objects.exists()
+        form = fromstring(resp2.content).forms[0]
+        assert form.action == '/add/'
+        assert form.fields['savepagenow'] == {expected_url!r}
+        resp2 = client.post(form.action, dict(form.form_values()), HTTP_HOST={ADMIN_HOST!r}, secure=False)
         assert resp2.status_code == 302, resp2.status_code
 
         snapshot = Snapshot.objects.filter(url={expected_url!r}).order_by('-created_at').first()
         assert snapshot is not None
+        assert snapshot.crawl.persona.name == 'Anonymous'
         assert resp2['Location'] == f"http://web.archivebox.localhost:5797/{{snapshot.url_path}}", resp2['Location']
         assert Snapshot.objects.filter(url={expected_url!r}).count() == 1
         """,
@@ -273,7 +342,7 @@ def _run_savepagenow_existing_snapshot_script(initialized_archive: Path, request
         crawl = Crawl.objects.create(urls=stored_url, created_by_id=created_by_id)
         snapshot = Snapshot.objects.create(url=stored_url, crawl=crawl)
 
-        client = Client()
+        client = Client(enforce_csrf_checks=True)
         resp = client.get('/web/' + target_url, HTTP_HOST='web.archivebox.localhost:5797')
         assert resp.status_code == 302, resp.status_code
         assert resp['Location'] == f"http://web.archivebox.localhost:5797/{{snapshot.url_path}}", resp['Location']
@@ -294,14 +363,14 @@ def _run_savepagenow_existing_snapshot_script(initialized_archive: Path, request
 
 def test_web_add_creates_and_reuses_snapshot_logged_in(initialized_archive):
     """/web/https://... should work for authenticated users even when public add is off."""
-    url = create_test_url(domain="example.com", path="savepagenow-auth")
+    url = create_test_url(domain="example.com", path="savepagenow-article")
     request_url = url.replace("https://", "")
     result = _run_savepagenow_script(initialized_archive, request_url, url, login=True, public_add_view=False, host=ADMIN_HOST)
     assert result.returncode == 0, f"SavePageNow shortcut (logged-in) test failed.\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
 
 
-def test_web_add_creates_and_reuses_snapshot_public(initialized_archive):
-    """/web/https://... should work when PUBLIC_ADD_VIEW is enabled without login."""
+def test_web_add_redirects_guests_to_sign_in(initialized_archive):
+    """/web/https://... requires staff even when PUBLIC_ADD_VIEW is enabled."""
     url = create_test_url(domain="example.com", path="savepagenow-public")
     request_url = url
     result = _run_savepagenow_script(

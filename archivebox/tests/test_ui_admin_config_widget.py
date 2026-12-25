@@ -92,23 +92,20 @@ def test_cold_config_widget_metadata_does_not_validate_live_values():
         config_field_metadata.cache_clear()
 
 
-def test_config_widget_metadata_flattens_plugin_schemas_once(monkeypatch):
+def test_config_widget_metadata_flattens_plugin_schemas_once():
+    import cProfile
+
     from archivebox.config import common
 
-    flatten = common._plugin_config_properties
-    calls = []
-
-    def track(schemas):
-        calls.append(True)
-        return flatten(schemas)
-
-    monkeypatch.setattr(common, "_plugin_config_properties", track)
+    # Start cold even if another form has already checked sensitive settings.
+    common._plugin_sensitive_config_keys.cache_clear()
     common.config_field_metadata.cache_clear()
     KeyValueWidget._render_config_options.cache_clear()
     try:
-        editor = str(KeyValueWidget().render("config", {"TIMEOUT": 47}))
+        with cProfile.Profile() as profile:
+            editor = str(KeyValueWidget().render("config", {"TIMEOUT": 47}))
         assert '"CHROME_WAIT_FOR":' in editor and 'value="47"' in editor
-        assert calls == [True]
+        assert sum(item.callcount for item in profile.getstats() if item.code is common._plugin_config_properties.__code__) == 1
         assert common.find_config_section("TIMEOUT") == "ARCHIVING_CONFIG"
         assert common.find_config_section("CHROME_WAIT_FOR") == "PLUGINS"
     finally:
@@ -280,8 +277,17 @@ def test_unconfigured_superuser_banner_uses_browser_assisted_setup_wizard():
     rows = html_parser.fromstring(html).xpath("//details[@data-section]")
     assert [row.get("data-section") for row in rows] == ["ingress", "auth", "permissions", "storage", "providers", "persona"]
     assert not any("open" in row.attrib for row in rows)
-    assert [row.get("data-status") for row in rows] == ["pending", "ready", "ready", "ready", "warning", "ready"]
-    assert "Set up your Archiving Persona (Login and Configuration Profile)" in html
+    assert [row.get("data-status") for row in rows] == ["pending", "ready", "ready", "ready", "optional", "ready"]
+    assert [row.find("summary").text.strip() for row in rows] == [
+        "Ingress: How you access your ArchiveBox Server's main HTTP URL",
+        "Auth: Sign-in method & password reset setup",
+        "Permissions: Which users can see captures and submit new URLs",
+        "Storage: Where your data is stored",
+        "AI: Setup Inference Providers for AI-Based Features (Optional)",
+        "Persona: Logins & configurations used during archiving",
+    ]
+    assert all(row.findtext("summary/small") for row in rows)
+    assert "pages that require a login" in rows[-1].findtext("summary/small")
     for key in ("BASE_URL", "SERVER_SECURITY_MODE", "PUBLIC_ADD_VIEW", "PERMISSIONS"):
         assert f'data-setting="{key}"' in html
     assert "data-auth" in html
@@ -342,7 +348,8 @@ def test_unconfigured_superuser_banner_uses_browser_assisted_setup_wizard():
     assert "PUBLIC_SNAPSHOTS" not in html
     assert "PUBLIC_ADD_VIEW" in html
     assert "saved URLs may contain private share tokens or other secrets" in SETUP_WIZARD_JS
-    assert "Anonymous visitors can submit malicious or private/intranet URLs" in SETUP_WIZARD_JS
+    assert "Staff with Add Crawl permission can submit URLs." in SETUP_WIZARD_JS
+    assert "Anonymous submissions" not in SETUP_WIZARD_JS
     assert "PERMISSIONS" in html
     assert "/admin/machine/machine/current/change/" in html
     assert "setup_wizard.css" in html

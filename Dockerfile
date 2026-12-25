@@ -45,7 +45,7 @@
 
 ARG ABX_DL_IMAGE=archivebox/abx-dl:main
 
-FROM archivebox/sonic:1.4.9 AS sonic
+FROM archivebox/sonic:1.10.2@sha256:cdff2c73c0f86504435af64b8aedc5b1e3d9364d04458539e4efc653a6e61dff AS sonic
 FROM ${ABX_DL_IMAGE} AS archivebox-runtime-base
 
 ARG TARGETPLATFORM
@@ -172,7 +172,8 @@ echo "[+] UV Installing ArchiveBox dependencies from pyproject.toml..."
 # artifact hashes in pylock.toml when another dependency changes.
 rm -f /etc/apt/apt.conf.d/docker-clean
 apt-get update -qq
-apt-get install -qq -y --no-install-recommends x11-utils libldap2
+# The DNS hook uses delv to validate the main hostname against the root trust anchor.
+apt-get install -qq -y --no-install-recommends x11-utils libldap2 bind9-dnsutils
 # Extend abx-dl's existing venv instead of clearing it. Clearing and later
 # copying a complete replacement over the base duplicates every venv byte in
 # the final overlay history even when most packages are unchanged.

@@ -22,6 +22,164 @@ def bucket(settings, tmp_path):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_index_only_reads_remote_files_without_restoring_or_rewriting(snapshot, bucket, initialized_archive):
+    import json
+    import sqlite3
+
+    from archivebox.plugins.updates import run_jobs
+    from archivebox.storage.maintenance import rescan_snapshot
+    from archivebox.tests.conftest import _set_archivebox_config
+
+    _set_archivebox_config(
+        initialized_archive,
+        "SEARCH_BACKEND_ENGINE=sqlite",
+        "SEARCH_BACKEND_SQLITE_ENABLED=True",
+        "SEARCH_BACKEND_SONIC_ENABLED=False",
+    )
+    assert snapshot.seal()
+    remote = bucket / snapshot.output_dir.relative_to(CONSTANTS.ARCHIVE_DIR)
+    selected = type(snapshot).objects.filter(pk=snapshot.pk)
+    (remote / "readability").mkdir(parents=True)
+    (remote / "readability/article.txt").write_text("Clementine")
+    with pytest.raises(FileNotFoundError, match="index.jsonl"):
+        rescan_snapshot(snapshot, storages["archive"])
+    assert not File.objects.filter(snapshot=snapshot).exists()
+    # Reproduce the partial inventory created by the old manifest importer.
+    article = remote / "readability/article.txt"
+    File.objects.bulk_create([File(snapshot=snapshot, path=article.relative_to(bucket).as_posix(), size=article.stat().st_size)])
+    # The manifest exists in the bucket but has no File row. Only an
+    # explicit rescan or the uploader can publish it to other nodes.
+    (remote / "index.jsonl").write_text(json.dumps(snapshot.to_json()) + "\n")
+    assert run_jobs(selected, ["--index-only"]) == 1
+    assert list(File.objects.filter(snapshot=snapshot).values_list("path", flat=True)) == [
+        (remote / "readability/article.txt").relative_to(bucket).as_posix(),
+    ]
+    # Live page markers are recorded before the browser closes. They are
+    # absent when a peer fetches the archived text from object storage.
+    (remote / "chrome").mkdir()
+    for name in ("url.txt", "target_id.txt"):
+        (remote / "chrome" / name).write_text("runtime")
+    rescan_snapshot(snapshot, storages["archive"])
+    for name in ("url.txt", "target_id.txt"):
+        (remote / "chrome" / name).unlink()
+    before = selected.values().get()
+    files = list(File.objects.filter(snapshot=snapshot).order_by("pk").values())
+    assert len(files) == 4
+    assert {row["path"].rsplit("/", 1)[1] for row in files} == {"index.jsonl", "article.txt", "url.txt", "target_id.txt"}
+    assert run_jobs(selected, ["--index-only"]) == 0
+    with sqlite3.connect(initialized_archive / "search.sqlite3") as db:
+        assert db.execute("SELECT snapshot_id FROM search_index WHERE search_index MATCH 'clementine'").fetchall() == [(snapshot.pk.hex,)]
+    assert selected.values().get() == before
+    assert list(File.objects.filter(snapshot=snapshot).order_by("pk").values()) == files
+    assert not snapshot.archiveresult_set.exists()
+    assert not (snapshot.output_dir / "readability/article.txt").exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_article_and_metadata_cards_are_readable_before_bulk_upload(snapshot, bucket, settings):
+    from django.utils import timezone
+
+    from archivebox.core.models import ArchiveResult
+    from archivebox.storage.workers import SMALL_UPLOAD_BYTES, upload_capture
+
+    settings.ARCHIVE_STORAGE_UPLOAD = True
+    storage = archive_storage()
+    root = snapshot.output_dir
+    destination = bucket / root.relative_to(CONSTANTS.ARCHIVE_DIR)
+    # Card wrappers can render from the database on any node. Their nested
+    # frames and metadata fetches need the actual files on that node too.
+    inputs = {
+        "readability/content.html": b"<article>The Problem With Weather Apps</article>",
+        "defuddle/content.html": b"<article>How are we still getting caught in the rain?</article>",
+        "chrome/navigation.json": b'{"url":"https://www.theatlantic.com/","status":200}',
+        "chrome/browser.json": b'{"product":"Chrome"}',
+    }
+    for plugin in ("readability", "defuddle", "chrome"):
+        (root / plugin).mkdir(parents=True)
+        files = {}
+        for path, data in inputs.items():
+            if path.startswith(plugin + "/"):
+                (root / path).write_bytes(data)
+                files[Path(path).name] = {"size": len(data)}
+        if plugin == "chrome":
+            large = root / plugin / "frame_loads.json"
+            large.write_bytes(b"[]" + b" " * SMALL_UPLOAD_BYTES)
+            files[large.name] = {"size": large.stat().st_size}
+        ArchiveResult.objects.create(snapshot=snapshot, plugin=plugin, status="succeeded", output_files=files)
+    (root / "chrome/extra.txt").write_text(snapshot.url)
+    snapshot.downloaded_at = timezone.now()
+    snapshot.save(update_fields=["downloaded_at"])
+    snapshot.write_index_jsonl()
+    assert snapshot.seal()
+    assert upload_capture(snapshot, storage, previews=True)
+    for path, data in inputs.items():
+        assert (destination / path).read_bytes() == data
+    assert not (destination / "chrome/extra.txt").exists()
+    assert not (destination / "chrome/frame_loads.json").exists()
+    assert not (destination / "index.jsonl").exists()
+    assert upload_capture(snapshot, storage)
+    assert (destination / "index.jsonl").is_file()
+    assert (destination / "chrome/extra.txt").read_text() == snapshot.url
+    assert (destination / "chrome/frame_loads.json").stat().st_size == SMALL_UPLOAD_BYTES + 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_index_inputs_wait_for_bulk_publication(snapshot, bucket, settings, tmp_path):
+    from django.utils import timezone
+
+    from archivebox.plugins.updates import snapshot_inputs
+    from archivebox.storage.backends import UploadPending
+    from archivebox.storage.workers import checkpoint_path, read_checkpoint, upload_capture
+
+    settings.ARCHIVE_STORAGE_UPLOAD = True
+    storage = archive_storage()
+    root = snapshot.output_dir
+    destination = bucket / root.relative_to(CONSTANTS.ARCHIVE_DIR)
+    image = Path(__file__).parent / "fixtures/redirected-image/image.png"
+    (root / "screenshot").mkdir(parents=True)
+    (root / "screenshot/screenshot.png").write_bytes(image.read_bytes())
+    (root / "title").mkdir()
+    (root / "title/title.txt").write_text("ArchiveBox")
+    snapshot.downloaded_at = timezone.now()
+    snapshot.save(update_fields=["downloaded_at"])
+    snapshot.write_index_jsonl()
+    assert snapshot.seal()
+    index = "index.jsonl"
+    manifest = File.objects.filter(snapshot=snapshot, path=(destination / index).relative_to(bucket).as_posix())
+    scratch = tmp_path / "inputs"
+    scratch.mkdir()
+
+    assert upload_capture(snapshot, storage, previews=True)
+    assert (destination / "screenshot/screenshot.png").read_bytes() == image.read_bytes()
+    assert not (destination / index).exists()
+    assert not manifest.exists()
+    with pytest.raises(UploadPending):
+        snapshot_inputs(snapshot, scratch, lambda name: True)
+
+    # A conflicting sibling leaves an incomplete capture. Neither a catalog
+    # scan nor a follower should mistake it for a published snapshot.
+    blocked = destination / "title/title.txt"
+    blocked.parent.mkdir()
+    blocked.write_text("different")
+    with pytest.raises(FileExistsError):
+        upload_capture(snapshot, storage)
+    assert not (destination / index).exists()
+    assert not File.objects.filter(snapshot=snapshot, path=blocked.relative_to(bucket).as_posix()).exists()
+    assert not manifest.exists()
+    assert index not in read_checkpoint(checkpoint_path(storage, snapshot))
+    with pytest.raises(UploadPending):
+        snapshot_inputs(snapshot, scratch, lambda name: True)
+    blocked.unlink()
+    assert upload_capture(snapshot, storage)
+    assert manifest.get().size == (destination / index).stat().st_size
+    assert index in read_checkpoint(checkpoint_path(storage, snapshot))
+    root.rename(tmp_path / "writer")
+    assert snapshot_inputs(snapshot, scratch, lambda name: True) == scratch
+    assert (scratch / index).read_bytes() == (destination / index).read_bytes()
+    assert (scratch / "title/title.txt").read_text() == "ArchiveBox"
+
+
+@pytest.mark.django_db(transaction=True)
 def test_rescan_commits_large_inventories_in_batches(snapshot, bucket):
     from django.db import connection
     from django.test.utils import CaptureQueriesContext
@@ -30,6 +188,7 @@ def test_rescan_commits_large_inventories_in_batches(snapshot, bucket):
     assert snapshot.seal()
     remote = bucket / snapshot.output_dir.relative_to(CONSTANTS.ARCHIVE_DIR) / "references"
     remote.mkdir(parents=True)
+    (remote.parent / "index.jsonl").write_text(snapshot.url)
     source = bucket / "notes.txt"
     source.write_text(snapshot.url)
     for number in range(1001):
@@ -42,9 +201,44 @@ def test_rescan_commits_large_inventories_in_batches(snapshot, bucket):
             rescan_snapshot(snapshot, storages["archive"])
         assert sum(query["sql"] == "COMMIT" for query in queries) >= 3
         rows = File.objects.filter(snapshot=snapshot)
-        assert rows.count() == rows.filter(size=source.stat().st_size).count() == 1001
+        assert rows.count() == 1002
+        assert rows.filter(path__endswith=".txt", size=source.stat().st_size).count() == 1001
         prefix = remote.relative_to(bucket).as_posix()
         assert dict(archive_storage().children(prefix)) == {f"{n}.txt": source.stat().st_size for n in range(1001)}
+
+
+@pytest.mark.django_db
+def test_remote_metadata_survives_upload_and_rescan(snapshot, bucket):
+    from archivebox.storage.maintenance import update_storage
+
+    root = snapshot.output_dir
+    proof = root / "opentimestamps/hashes.json.ots"
+    proof.parent.mkdir(parents=True, exist_ok=True)
+    proof.write_bytes((Path(__file__).parent / "fixtures/legacy_proofs/opentimestamps/stamp-tc1mgx85" / proof.name).read_bytes())
+    result = snapshot.archiveresult_set.create(
+        plugin="opentimestamps",
+        status="succeeded",
+        output_files={proof.name: {"size": proof.stat().st_size, "mimetype": "application/vnd.opentimestamps.ots"}},
+    )
+    assert snapshot.seal()
+    snapshot.write_index_jsonl()
+    selected = type(snapshot).objects.filter(pk=snapshot.pk)
+    update_storage(selected, "upload", batch_size=1)
+    files = File.objects.filter(snapshot=snapshot, archiveresult=result)
+    assert files.get().mimetype == "application/vnd.opentimestamps.ots"
+    files.delete()
+    snapshot.archiveresult_set.filter(pk=result.pk).update(output_files={proof.name: {"size": 1, "mimetype": ""}})
+    update_storage(selected, "rescan", batch_size=1)
+    result.refresh_from_db()
+    assert files.get().mimetype == result.output_files[proof.name]["mimetype"] == "application/vnd.opentimestamps.ots"
+    assert files.get().size == result.output_files[proof.name]["size"] == proof.stat().st_size
+    # Backfill on a peer with an interrupted restore must leave both
+    # verified copies of the metadata alone.
+    published = proof.stat().st_size
+    proof.write_bytes(proof.read_bytes()[:10])
+    update_storage(selected, "backfill", batch_size=1)
+    result.refresh_from_db()
+    assert result.output_files[proof.name]["size"] == files.get().size == published
 
 
 @pytest.mark.django_db
@@ -56,6 +250,8 @@ def test_storage_update(snapshot, bucket):
     prefix = root.relative_to(CONSTANTS.ARCHIVE_DIR)
     remote = bucket / prefix / "wget"
     remote.mkdir(parents=True)
+    (remote.parent / "index.jsonl").write_text(snapshot.url)
+    result = snapshot.archiveresult_set.create(plugin="wget", status="succeeded", output_files={"index.html": {}})
     asset = Path(__file__).resolve().parents[2] / "publicsite/assets/icon.png"
     (remote / asset.name).write_bytes(asset.read_bytes())
     (remote / "index.html").write_text(snapshot.url)
@@ -69,6 +265,7 @@ def test_storage_update(snapshot, bucket):
         update_storage(rows, "rescan", batch_size=1)
     # Historical catalogs can contain two rows for a single object.
     key = str(prefix / "wget/index.html")
+    assert File.objects.get(snapshot=snapshot, path=key).archiveresult == result
     File.objects.bulk_create([File(snapshot=snapshot, path=key, size=0)])
     update_storage(rows, "rescan", batch_size=1)
     assert File.objects.filter(snapshot=snapshot, path=key, size=(remote / "index.html").stat().st_size).count() == 2
@@ -96,6 +293,7 @@ def test_snapshot_delete_batches_catalog_and_queues_every_key(snapshot, bucket):
     assert snapshot.seal()
     remote = bucket / snapshot.output_dir.relative_to(CONSTANTS.ARCHIVE_DIR) / "attachments"
     remote.mkdir(parents=True)
+    (remote.parent / "index.jsonl").write_text(snapshot.url)
     for number in range(1001):
         (remote / f"{number}.txt").write_text(snapshot.url)
     rescan_snapshot(snapshot, storages["archive"])
@@ -103,12 +301,13 @@ def test_snapshot_delete_batches_catalog_and_queues_every_key(snapshot, bucket):
     with CaptureQueriesContext(connection) as queries:
         total, counts = snapshot.delete()
     assert sum(query["sql"] == "COMMIT" for query in queries) >= 4
-    assert counts["storage.File"] == 1001 and total == sum(counts.values())
+    assert counts["storage.File"] == 1002 and total == sum(counts.values())
     assert not File.objects.filter(snapshot_id=pk).exists()
     assert Process.objects.filter(worker_type="storage-delete", status="queued").count() == 3
     assert len(list(remote.iterdir())) == 1001
     drain_deletions(storages["archive"])
     assert not list(remote.iterdir())
+    assert not (remote.parent / "index.jsonl").exists()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -126,6 +325,7 @@ def test_snapshot_files_without_a_plugin(snapshot, bucket, client):
     root.mkdir(parents=True, exist_ok=True)
     notes = root / "research notes.txt"
     notes.write_text(snapshot.url)
+    snapshot.write_index_jsonl()
     assert snapshot.seal()
     selected = type(snapshot).objects.filter(pk=snapshot.pk)
     update_storage(selected, "backfill", batch_size=1)
@@ -189,6 +389,7 @@ def test_rerun_replaces_only_successful_declared_outputs(snapshot, bucket, tmp_p
         status="succeeded",
         output_files={"title.txt": {"size": path.stat().st_size}},
     )
+    snapshot.write_index_jsonl()
     assert snapshot.seal()
     upload("snapshot", snapshot.pk)
     name = path.relative_to(CONSTANTS.ARCHIVE_DIR).as_posix()
@@ -313,13 +514,22 @@ def test_storage_migrate_remote_legacy(snapshot, bucket):
     remote = bucket / legacy / "title/title.txt"
     remote.parent.mkdir(parents=True)
     remote.write_text(snapshot.url)
+    import click
+
+    with pytest.raises(click.ClickException):
+        update_storage(selected, "migrate", batch_size=1)
+    assert remote.read_text() == snapshot.url
+    assert not File.objects.filter(snapshot=snapshot).exists()
+    (bucket / legacy / "index.jsonl").write_text(snapshot.url)
     for _ in range(2):
         update_storage(selected, "migrate", batch_size=1)
         snapshot.refresh_from_db()
         assert not snapshot.fs_migration_needed
         assert (snapshot.output_dir / "title/title.txt").read_text() == snapshot.url
-        assert (bucket / current / "title/title.txt").read_bytes() == remote.read_bytes()
+        assert (bucket / current / "title/title.txt").read_text() == snapshot.url
         assert File.objects.filter(snapshot=snapshot, path=str(current / "title/title.txt")).count() == 1
+        assert not File.objects.filter(snapshot=snapshot, path__startswith=str(legacy)).exists()
+    assert not remote.exists()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -332,6 +542,7 @@ def test_storage_delete_requires_original_destination(snapshot, bucket, settings
     path = snapshot.output_dir / "title/title.txt"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(snapshot.url)
+    snapshot.write_index_jsonl()
     assert snapshot.seal()
     upload("snapshot", snapshot.pk)
     relative = path.relative_to(CONSTANTS.ARCHIVE_DIR)
@@ -405,6 +616,7 @@ def test_active_upload_defers_deletion_on_default_database(snapshot, bucket, set
     local = snapshot.output_dir / "title/title.txt"
     local.parent.mkdir(parents=True, exist_ok=True)
     local.write_text(snapshot.url)
+    snapshot.write_index_jsonl()
     assert snapshot.seal()
     upload("snapshot", snapshot.pk)
     remote = bucket / local.relative_to(CONSTANTS.ARCHIVE_DIR)
@@ -789,6 +1001,9 @@ def test_sources_mirror_without_exposing_raw_urls(snapshot, bucket, settings):
 
 @pytest.mark.django_db(transaction=True)
 def test_extension_refreshes_stale_persona_copies(snapshot, bucket, settings, client, api_headers):
+    import json
+    from asgiref.sync import async_to_sync
+    from archivebox.workers.runner import CrawlRunner
     from archivebox.personas.models import Persona
     from archivebox.storage.inputs import sync_personas
     from archivebox.tests.conftest import api_client_request
@@ -824,5 +1039,648 @@ def test_extension_refreshes_stale_persona_copies(snapshot, bucket, settings, cl
         p.prepare_runtime_for_crawl(crawl)
         assert (runtime / "cookies.txt").read_bytes() == b""
         assert (runtime / "auth.json").read_text().strip() == "{}"
+
+        crawl.persona = sync(auth_json={"cookies": [], "origins": []})
+        crawl.save(update_fields=["persona"])
+        runner = CrawlRunner(crawl)
+        runner.load_run_state()
+        admit = async_to_sync(runner.load_snapshot_payload)
+        jar = "example.com\tFALSE\t/\tTRUE\t0\tcolor\tblue\n"
+        update = {"SOURCE": "archivebox-browser-extension", "cookies": [{"domain": "example.com", "name": "color", "value": "blue"}]}
+        sync(cookies_txt=jar, auth_json=dict(update, origins=[{"origin": "https://example.com"}]))
+        admit(str(snapshot.pk))
+        assert (runtime / "cookies.txt").read_text() == jar
+        state = json.loads((runtime / "auth.json").read_bytes())
+        assert state["cookies"] == update["cookies"] and state["origins"] == []
+        # An importer can be claimed on another node before its next persona sync.
+        from archivebox.config.common import get_config
+        from archivebox.importers.models import ImporterSource
+        from archivebox.importers.service import _importer_env
+
+        source = ImporterSource.objects.create(
+            name="Bookmarks",
+            plugin="importers_browser",
+            feed="x_bookmarks",
+            persona=p,
+            created_by=crawl.created_by,
+        )
+        cookies.write_bytes(first[0])
+        auth.unlink()
+        env = _importer_env(source, get_config(persona=p))
+        assert Path(env["COOKIES_FILE"]).read_text() == jar
+        assert json.loads(Path(env["AUTH_STORAGE_FILE"]).read_bytes())["cookies"] == update["cookies"]
+        before = (runtime / "cookies.txt").stat().st_mtime_ns
+        sync(cookies_txt=jar, auth_json=dict(update, captured_at="2026-12-21"))
+        admit(str(snapshot.pk))
+        assert (runtime / "cookies.txt").stat().st_mtime_ns == before
     finally:
         p.cleanup_runtime_for_crawl(crawl)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_persona_directory_sync(snapshot, bucket, settings, tmp_path):
+    from archivebox.personas.models import Persona
+    from archivebox.storage.inputs import publish_persona, sync_personas
+
+    settings.ARCHIVE_STORAGE_UPLOAD = True
+    persona = Persona.objects.create(name=f"peer-{snapshot.pk}")
+    persona.ensure_dirs()
+    (persona.path / "auth.json").write_text("{}")
+    publish_persona(persona)
+    files = {
+        "chrome_profile/Default/Preferences": b'{"browser":{}}',
+        "chrome_downloads/large.bin": bytes(range(256)) * 34000,
+        "chrome_extensions/addon/manifest.json": b'{"manifest_version":3}',
+        "chrome_extension/icons/icon.png": (Path(__file__).resolve().parents[2] / "publicsite/assets/icon.png").read_bytes(),
+        "extra/.hidden": b"private persona contents",
+    }
+    for name, data in files.items():
+        path = persona.path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    (persona.path / ".browser").mkdir()
+    (persona.path / ".browser/owner").write_text("local")
+    (persona.path / "external").symlink_to(tmp_path, target_is_directory=True)
+    sync_personas()
+    persona.path.rename(tmp_path / "original")
+    crawl = snapshot.crawl
+    try:
+        persona.prepare_runtime_for_crawl(crawl)
+        runtime = persona.runtime_root_for_crawl(crawl)
+        for root in (persona.path, runtime):
+            for name, data in files.items():
+                assert (root / name).read_bytes() == data
+            assert not (root / ".browser").exists()
+            assert not (root / "external").is_symlink()
+        assert all(files["extra/.hidden"] not in obj.read_bytes() for obj in bucket.rglob("*") if obj.is_file())
+        previous = sync_personas()
+        (persona.path / "extra/.hidden").unlink()
+        (persona.path / "chrome_downloads/large.bin").write_bytes(b"updated")
+        sync_personas(previous)
+        persona.path.rename(tmp_path / "updated")
+        (tmp_path / "original").rename(persona.path)
+        sync_personas()
+        assert not (persona.path / "extra/.hidden").exists()
+        assert (persona.path / "chrome_downloads/large.bin").read_bytes() == b"updated"
+        assert (persona.path / ".browser/owner").read_text() == "local"
+        persona.prepare_runtime_for_snapshot(snapshot)
+        peer = persona.runtime_root_for_snapshot(snapshot)
+        assert (peer / "extra/.hidden").read_bytes() == files["extra/.hidden"]
+        assert (peer / "chrome_downloads/large.bin").read_bytes() == files["chrome_downloads/large.bin"]
+        persona.prepare_runtime_for_crawl(crawl, use_template=False)
+        assert not (runtime / "extra").exists()
+    finally:
+        persona.cleanup_runtime_for_crawl(crawl)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_chrome_reopens_replicated_persona(snapshot, bucket, settings, tmp_path, browser_runtime, recursive_test_site):
+    from playwright.sync_api import sync_playwright
+    from archivebox.config.common import get_config
+    from archivebox.importers.models import ImporterSource
+    from archivebox.importers.service import _importer_env
+    from archivebox.personas.models import Persona
+    from archivebox.storage.inputs import sync_personas
+
+    settings.ARCHIVE_STORAGE_UPLOAD = True
+    persona = Persona.objects.create(name=f"chrome-{snapshot.pk}")
+    persona.ensure_dirs()
+    launch = {"executable_path": str(browser_runtime["chrome_binary"]), "args": browser_runtime["chrome_args"]}
+    origin = recursive_test_site["root_url"]
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch_persistent_context(persona.CHROME_USER_DATA_DIR, **launch)
+        page = browser.new_page()
+        page.goto(origin)
+        page.evaluate("localStorage.setItem('replica', 'preserved')")
+        browser.close()
+    sync_personas()
+    persona.path.rename(tmp_path / "original-browser")
+    crawl = snapshot.crawl
+    try:
+        persona.prepare_runtime_for_crawl(crawl)
+        runtime_profile = persona.runtime_profile_dir_for_crawl(crawl)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch_persistent_context(str(runtime_profile), **launch)
+            page = browser.new_page()
+            page.goto(origin)
+            assert page.evaluate("localStorage.getItem('replica')") == "preserved"
+            browser.close()
+    finally:
+        persona.cleanup_runtime_for_crawl(crawl)
+
+    # A different peer can claim a browser import before the profile mirror
+    # polls. Open the exact directory the importer passes to browser-open.
+    persona.path.rename(tmp_path / "crawl-peer")
+    source = ImporterSource.objects.create(
+        name="Bookmarks",
+        plugin="importers_browser",
+        feed="x_bookmarks",
+        persona=persona,
+        created_by=crawl.created_by,
+    )
+    env = _importer_env(source, get_config(persona=persona))
+    profile = Path(env["PERSONAS_DIR"]) / env["ACTIVE_PERSONA"] / "chrome_profile"
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch_persistent_context(str(profile), **launch)
+        try:
+            page = browser.new_page()
+            page.goto(origin)
+            assert page.evaluate("localStorage.getItem('replica')") == "preserved"
+        finally:
+            browser.close()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_import_publishes_profile_before_first_peer_crawl(snapshot, bucket, settings, tmp_path):
+    from archivebox.personas.importers import import_persona_from_source
+    from archivebox.personas.models import Persona
+    from archivebox.tests.test_ui_admin_persona import _make_profile_source
+
+    settings.ARCHIVE_STORAGE_UPLOAD = True
+    persona = Persona.objects.create(name=f"import-{snapshot.pk}")
+    source = _make_profile_source(tmp_path)
+    import_persona_from_source(persona, source, copy_profile=True, import_cookies=False)
+    persona.path.rename(tmp_path / "imported")
+    try:
+        persona.prepare_runtime_for_crawl(snapshot.crawl)
+        assert (persona.runtime_profile_dir_for_crawl(snapshot.crawl) / "Default/Preferences").read_text() == "{}"
+    finally:
+        persona.cleanup_runtime_for_crawl(snapshot.crawl)
+
+
+@pytest.mark.django_db
+def test_pinned_extension_build_restored_only_to_configured_collection_path(bucket, settings, tmp_path):
+    from archivebox.storage.personas import sync_extensions
+
+    settings.ARCHIVE_STORAGE_UPLOAD = True
+    path = CONSTANTS.DATA_DIR / "tlsnotary-extensions" / "beta1"
+    path.mkdir(parents=True)
+    (path / "archivebox-build.json").write_text('{"bundles":{}}')
+    (path / "manifest.json").write_text('{"manifest_version":3}')
+    env = {"TLSNOTARY_EXTENSION_DIR": str(path)}
+    sync_extensions(env, publish=True)
+    path.rename(tmp_path / "published")
+    sync_extensions({"TLSNOTARY_EXTENSION_DIR": str(tmp_path / "outside/tlsnotary-extensions/beta1")})
+    assert not (tmp_path / "outside/tlsnotary-extensions").exists()
+    sync_extensions(env)
+    for file in (tmp_path / "published").iterdir():
+        assert file.read_bytes() == (path / file.name).read_bytes()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_failed_profile_restore_keeps_previous_template(snapshot, bucket, settings, tmp_path):
+    import shutil
+    from cryptography.fernet import InvalidToken
+    from archivebox.personas.models import Persona
+    from archivebox.storage.inputs import sync_personas
+
+    settings.ARCHIVE_STORAGE_UPLOAD = True
+    persona = Persona.objects.create(name=f"failed-{snapshot.pk}")
+    persona.ensure_dirs()
+    saved = persona.path / "chrome_downloads/file"
+    saved.write_text("original")
+    sync_personas()
+    shutil.copytree(persona.path, tmp_path / "previous")
+    saved.write_text("new")
+    sync_personas()
+    persona.path.rename(tmp_path / "new")
+    (tmp_path / "previous").rename(persona.path)
+    for part in bucket.rglob("part"):
+        part.write_bytes(part.read_bytes()[:-4])
+    with pytest.raises(InvalidToken):
+        persona.prepare_runtime_for_crawl(snapshot.crawl)
+    assert saved.read_text() == "original"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("version,layout", [("0.9.0", 1), ("0.9.4", 2), ("0.9.5", 0)])
+def test_reconcile_missing_snapshot_index(snapshot, bucket, tmp_path, version, layout, settings):
+    settings.ARCHIVE_STORAGE_UPLOAD = True
+    from django.utils import timezone
+    from archivebox.core.models import ArchiveResult
+    from archivebox.plugins.updates import snapshot_inputs
+    from archivebox.storage.maintenance import reconcile_catalog
+    from archivebox.storage.workers import upload_claim
+
+    snapshot.fs_version = version
+    snapshot.downloaded_at = timezone.now()
+    snapshot.save(update_fields=["fs_version", "downloaded_at"])
+    result = ArchiveResult.objects.create(snapshot=snapshot, plugin="responses", status="succeeded")
+    assert snapshot.seal()
+    before = type(snapshot).objects.values().get(pk=snapshot.pk)
+    root = snapshot.storage_path_candidates()[layout]
+    remote = bucket / root.relative_to(CONSTANTS.ARCHIVE_DIR)
+    (remote / "responses").mkdir(parents=True)
+    (remote / "responses/index.jsonl").write_text(snapshot.url)
+    (remote / "notes.txt").write_text(snapshot.url)
+    rows = File.objects.filter(snapshot=snapshot)
+    key = (remote / "responses/index.jsonl").relative_to(bucket).as_posix()
+    # Old imports recorded the size at hook completion, before the final write.
+    (entry,) = rows.bulk_create([File(snapshot=snapshot, archiveresult=result, path=key, size=1)])
+    storage = archive_storage()
+    # A plugin's index cannot stand in for the root. Do not import
+    # other outputs from a partial listing while the root is absent.
+    reconcile_catalog(storage)
+    assert rows.get() == entry
+    (remote / "index.jsonl").write_text(snapshot.url)
+    with upload_claim(snapshot):
+        reconcile_catalog(storage)
+        assert rows.get() == entry
+    reconcile_catalog(storage)
+    snapshot.refresh_from_db()
+    assert not snapshot.fs_migration_needed and snapshot.output_dir.name == snapshot.pk.hex
+    if layout:
+        assert not (remote / "responses/index.jsonl").exists()
+    remote = bucket / snapshot.output_dir.relative_to(CONSTANTS.ARCHIVE_DIR)
+    assert rows.count() == 3
+    assert rows.get(pk=entry.pk).archiveresult == result
+    assert rows.get(pk=entry.pk).size == (remote / "responses/index.jsonl").stat().st_size
+    assert rows.get(pk=entry.pk).path.name == (remote / "responses/index.jsonl").relative_to(bucket).as_posix()
+    assert rows.get(path=str((remote / "index.jsonl").relative_to(bucket))).archiveresult is None
+    assert not snapshot.output_dir.exists()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    assert snapshot_inputs(snapshot, scratch, lambda name: name == "notes.txt") == scratch
+    assert (scratch / "notes.txt").read_text() == snapshot.url
+    # No orphan discovery under an already complete snapshot.
+    (remote / "unrelated.txt").write_text(snapshot.url)
+    reconcile_catalog(storage)
+    assert rows.count() == 3
+    after = type(snapshot).objects.values().get(pk=snapshot.pk)
+    assert before | {"fs_version": snapshot._fs_current_version(), "modified_at": snapshot.modified_at} == after
+
+
+@pytest.mark.django_db(transaction=True)
+def test_incomplete_restore_keeps_catalog_migration_discoverable(snapshot, bucket, settings):
+    from archivebox.storage.maintenance import missing_indexes, rescan_snapshot
+
+    settings.ARCHIVE_STORAGE_UPLOAD = True
+    assert snapshot.seal()
+    current = snapshot.output_dir
+    snapshot.fs_version = "0.9.4"
+    snapshot.save(update_fields=["fs_version"])
+    remote = bucket / current.relative_to(CONSTANTS.ARCHIVE_DIR)
+    (remote / "title").mkdir(parents=True)
+    (remote / "title/title.txt").write_text(snapshot.url)
+    (remote / "index.jsonl").write_text(snapshot.url)
+    # A file blocking a directory interrupts restore after catalog writes.
+    current.mkdir(parents=True, exist_ok=True)
+    (current / "title").write_text("occupied")
+    storage = archive_storage()
+    with pytest.raises(FileExistsError):
+        rescan_snapshot(snapshot, storage, migrate=True, restore=True)
+    snapshot.refresh_from_db()
+    rows = File.objects.filter(snapshot=snapshot)
+    assert rows.count() == 2 and rows.filter(path__endswith="/index.jsonl").exists()
+    assert snapshot.fs_version == "0.9.4"
+    assert snapshot.pk in {row.pk for row in missing_indexes()}
+    (current / "title").unlink()
+    assert rescan_snapshot(snapshot, storage, migrate=True, restore=True)
+    snapshot.refresh_from_db()
+    assert not snapshot.fs_migration_needed
+    assert (current / "title/title.txt").read_text() == snapshot.url
+    assert rows.count() == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_catalog_checks_old_outputs_before_empty_imports(crawl, bucket):
+    from archivebox.core.models import Snapshot
+    from archivebox.storage.maintenance import missing_indexes
+
+    # Imports with no recorded outputs can surround a small block of actual
+    # moves. They must still be checked for a remote manifest on every pass.
+    snapshots = Snapshot.objects.bulk_create(
+        [
+            Snapshot(
+                crawl=crawl,
+                url=f"https://github.com/ArchiveBox/ArchiveBox/issues/{n}",
+                timestamp=str(1725629932 + n),
+                status=Snapshot.StatusChoices.SEALED,
+                retry_at=None,
+                output_size=size,
+                fs_version="0.9.0",
+            )
+            for n, size in enumerate([0, 123, 0, 345, 0])
+        ],
+    )
+    selected = {item.pk for item in snapshots}
+    order = [item.pk for item in missing_indexes() if item.pk in selected]
+    assert len(order) == len(selected) and set(order) == selected
+    assert set(order[:2]) == {snapshots[1].pk, snapshots[3].pk}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_pending_catalog_page_skips_snapshot_migrated_by_peer(snapshot, bucket, settings):
+    from archivebox.storage.maintenance import missing_indexes, rescan_snapshot
+    from archivebox.storage.workers import UploadBusy
+
+    settings.ARCHIVE_STORAGE_UPLOAD = True
+    snapshot.fs_version = "0.9.0"
+    snapshot.save(update_fields=["fs_version"])
+    assert snapshot.seal()
+    stale = next(item for item in missing_indexes() if item.pk == snapshot.pk)
+    old = bucket / snapshot.timestamp
+    old.mkdir(parents=True)
+    (old / "index.jsonl").write_text(snapshot.url)
+    storage = archive_storage()
+    assert rescan_snapshot(snapshot, storage, migrate=True)
+    # Another node already completed this item while the rest of the
+    # catalog page was processing. Reject it at claim time, before LIST.
+    with pytest.raises(UploadBusy):
+        rescan_snapshot(stale, storage, migrate=True)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_catalog_recovers_legacy_capture_without_download_metadata(snapshot, bucket, settings):
+    import json
+
+    from archivebox.storage.inventory import snapshot_roots
+    from archivebox.storage.maintenance import reconcile_catalog
+
+    settings.ARCHIVE_STORAGE_UPLOAD = True
+    snapshot.fs_version = "0.9.0"
+    snapshot.save(update_fields=["fs_version"])
+    assert snapshot.seal()
+    assert not snapshot.downloaded_at and not snapshot.output_size
+    current, dashed, _ = (path.relative_to(CONSTANTS.ARCHIVE_DIR) for path in snapshot_roots(snapshot))
+    rows = File.objects.filter(snapshot=snapshot)
+    storage = archive_storage()
+    reconcile_catalog(storage)
+    snapshot.refresh_from_db()
+    assert snapshot.fs_version == "0.9.0" and not rows.exists()
+
+    # Only the real manifest can establish the layout on a cold peer.
+    content = (json.dumps(snapshot.to_json()) + "\n").encode()
+    (bucket / dashed).mkdir(parents=True)
+    (bucket / dashed / "index.jsonl").write_bytes(content)
+    reconcile_catalog(storage)
+    snapshot.refresh_from_db()
+    assert snapshot.fs_version == snapshot._fs_current_version()
+    assert (bucket / current / "index.jsonl").read_bytes() == content
+    assert not (bucket / dashed / "index.jsonl").exists()
+    entry = rows.get()
+    assert entry.path.name == str(current / "index.jsonl") and entry.size == len(content)
+    assert not snapshot.downloaded_at and not snapshot.archiveresult_set.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_cold_backfill_uses_published_files(snapshot, bucket):
+    import click
+    from archivebox.core.models import ArchiveResult
+    from archivebox.storage.maintenance import update_storage
+
+    result = ArchiveResult.objects.create(
+        snapshot=snapshot,
+        plugin="title",
+        status="succeeded",
+        output_files={"title.txt": {"size": 123}, "gone.txt": {"size": 9}},
+    )
+    assert snapshot.seal()
+    selected = type(snapshot).objects.filter(pk=snapshot.pk)
+    remote = bucket / snapshot.output_dir.relative_to(CONSTANTS.ARCHIVE_DIR)
+    (remote / "title").mkdir(parents=True)
+    (remote / "title/title.txt").write_text(snapshot.url)
+    with pytest.raises(click.ClickException, match="index.jsonl"):
+        update_storage(selected, "backfill", batch_size=1)
+    assert not File.objects.filter(snapshot=snapshot).exists()
+    (remote / "index.jsonl").write_text(snapshot.url)
+    # Backfill never reaches out to the remote. The storage worker repairs
+    # the catalog independently from the actual remote inventory.
+    with pytest.raises(click.ClickException, match="index.jsonl"):
+        update_storage(selected, "backfill", batch_size=1)
+    from archivebox.storage.maintenance import reconcile_catalog
+
+    for _ in range(2):
+        reconcile_catalog(archive_storage())
+    rows = File.objects.filter(snapshot=snapshot)
+    assert rows.count() == 2
+    assert rows.get(archiveresult=result).size == len(snapshot.url)
+    assert rows.get(archiveresult=None).path.name == (remote / "index.jsonl").relative_to(bucket).as_posix()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_reconcile_skips_pending_result_deletion(snapshot, bucket):
+    from django.utils import timezone
+    from archivebox.core.models import ArchiveResult
+    from archivebox.storage.cleanup import drain_deletions
+    from archivebox.storage.maintenance import reconcile_catalog
+
+    snapshot.downloaded_at = timezone.now()
+    snapshot.save(update_fields=["downloaded_at"])
+    result = ArchiveResult.objects.create(snapshot=snapshot, plugin="title", status="succeeded", output_files={"title.txt": {"size": 4}})
+    assert snapshot.seal()
+    remote = bucket / snapshot.output_dir.relative_to(CONSTANTS.ARCHIVE_DIR)
+    (remote / "title").mkdir(parents=True)
+    (remote / "title/title.txt").write_text("gone")
+    (remote / "index.jsonl").write_text(snapshot.url)
+    result.delete()
+    storage = archive_storage()
+    rows = File.objects.filter(snapshot=snapshot)
+    reconcile_catalog(storage)
+    assert (remote / "title/title.txt").exists()
+    assert not rows.exists()
+    drain_deletions(storage)
+    reconcile_catalog(storage)
+    assert not (remote / "title/title.txt").exists()
+    assert rows.get().path.name == (remote / "index.jsonl").relative_to(bucket).as_posix()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("version", ["0.7.2", "0.9.4", "0.9.5"])
+def test_upload_migrates_before_registering(snapshot, bucket, version):
+    from uuid import UUID
+    from django.utils import timezone
+    from archivebox.storage.workers import upload
+
+    snapshot.fs_version = version
+    snapshot.downloaded_at = timezone.now()
+    snapshot.save(update_fields=["fs_version", "downloaded_at"])
+    assert snapshot.seal()
+    current = snapshot.get_storage_path_for_version(snapshot._fs_current_version())
+    legacy = snapshot.output_dir if version.startswith("0.7.") else current.with_name(str(UUID(str(snapshot.pk))))
+    (legacy / "title").mkdir(parents=True)
+    (legacy / "title/title.txt").write_text(snapshot.url)
+    (legacy / "index.json").write_text("{}")
+    before = (legacy / "title/title.txt").read_bytes()
+    upload("snapshot", snapshot.pk)
+    snapshot.refresh_from_db()
+    assert snapshot.output_dir == current and not snapshot.fs_migration_needed
+    assert not (legacy / "title/title.txt").exists()
+    assert not (bucket / legacy.relative_to(CONSTANTS.ARCHIVE_DIR)).exists()
+    prefix = current.relative_to(CONSTANTS.ARCHIVE_DIR)
+    assert (bucket / prefix / "title/title.txt").read_bytes() == before
+    assert (bucket / prefix / "index.jsonl").stat().st_size > 0
+    assert set(File.objects.filter(snapshot=snapshot).values_list("path", flat=True)) == {
+        str(prefix / name) for name in ("title/title.txt", "index.json", "index.jsonl")
+    }
+
+
+@pytest.mark.django_db(transaction=True)
+def test_remote_migration_conflict_and_resume(snapshot, bucket, settings):
+    from archivebox.storage.maintenance import reconcile_catalog, rescan_snapshot
+
+    snapshot.fs_version = "0.7.2"
+    snapshot.save(update_fields=["fs_version"])
+    assert snapshot.seal()
+    old = bucket / snapshot.timestamp
+    current = bucket / snapshot.get_storage_path_for_version(snapshot._fs_current_version()).relative_to(CONSTANTS.ARCHIVE_DIR)
+    old.mkdir(parents=True)
+    current.mkdir(parents=True)
+    (old / "index.json").write_text("{}")
+    (old / "content").write_text("first")
+    (current / "content").write_text("other")
+    storage = archive_storage()
+    settings.ARCHIVE_STORAGE_UPLOAD = False
+    reconcile_catalog(storage)
+    assert not File.objects.filter(snapshot=snapshot).exists()
+    assert (old / "content").read_text() == "first"
+    with pytest.raises(ValueError, match="requires storage migration"):
+        rescan_snapshot(snapshot, storage)
+    settings.ARCHIVE_STORAGE_UPLOAD = True
+    with pytest.raises(FileExistsError):
+        rescan_snapshot(snapshot, storage, migrate=True)
+    snapshot.refresh_from_db()
+    assert snapshot.fs_migration_needed
+    assert not File.objects.filter(snapshot=snapshot).exists()
+    assert (old / "content").read_text() == "first"
+    assert (current / "content").read_text() == "other"
+    assert not (current / "index.json").exists()
+    (current / "content").write_text("first")
+    assert rescan_snapshot(snapshot, storage, migrate=True)
+    assert not list(old.iterdir())
+    assert (current / "content").read_text() == "first"
+    assert (current / "index.json").read_text() == "{}"
+    assert (current / "index.jsonl").stat().st_size
+    assert File.objects.filter(snapshot=snapshot).count() == 3
+
+
+@pytest.mark.django_db(transaction=True)
+def test_layout_migration_preserves_published_manifest(snapshot, bucket, settings):
+    import json
+
+    from archivebox.storage.inventory import snapshot_roots
+    from archivebox.storage.workers import upload_capture
+    from archivebox.workers.runner import run_snapshot_maintenance
+
+    settings.ARCHIVE_STORAGE_UPLOAD = True
+    snapshot.fs_version = "0.9.0"
+    snapshot.save(update_fields=["fs_version"])
+    assert snapshot.seal()
+    root, dashed, _ = snapshot_roots(snapshot)
+    original = (json.dumps(snapshot.to_json()) + "\n").encode()
+    for directory in (dashed, bucket / root.relative_to(CONSTANTS.ARCHIVE_DIR)):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "index.jsonl").write_bytes(original)
+
+    assert run_snapshot_maintenance(str(snapshot.pk))
+    snapshot.refresh_from_db()
+    assert snapshot.fs_version == snapshot._fs_current_version()
+    assert (root / "index.jsonl").read_bytes() == original
+    assert upload_capture(snapshot, archive_storage())
+    assert (bucket / root.relative_to(CONSTANTS.ARCHIVE_DIR) / "index.jsonl").read_bytes() == original
+
+
+@pytest.mark.django_db(transaction=True)
+def test_capture_and_reimport_files(initialized_archive, browser_runtime, httpserver):
+    """Exercise real producers, Chrome cleanup, registration and portable recovery."""
+    import json
+    import shutil
+
+    from archivebox.core.models import ArchiveResult, Snapshot
+    from archivebox.tests.conftest import capture_replay_page, run_archivebox_cmd
+    from archivebox.tests.test_orm_helpers import use_archivebox_db
+
+    root = initialized_archive
+    url, env, _ = capture_replay_page(root, httpserver, browser_runtime, depth=1, max_urls=2)
+    with use_archivebox_db(root):
+        snapshot = Snapshot.objects.get(url=url, status="sealed")
+        # Discovery must work with the primary HTML alone. Follow the
+        # article's link through normal URL admission and a second capture.
+        child = Snapshot.objects.get(crawl=snapshot.crawl, depth=1, status="sealed")
+        assert child.url == httpserver.url_for("/notes.html")
+        assert child.created_at < snapshot.downloaded_at
+        assert File.objects.filter(snapshot=child, archiveresult__plugin="screenshot").exists()
+        results = ArchiveResult.objects.filter(snapshot=snapshot)
+        assert results.filter(plugin="screenshot", status="succeeded").exists()
+        assert results.filter(plugin="chrome", status="succeeded").exists()
+        directory = next((root / "archive/users").glob(f"*/snapshots/*/*/{snapshot.pk.hex}"))
+        index = directory / "index.jsonl"
+        records = [json.loads(line) for line in index.read_text().split("\n") if line]
+        canonical = {str(r.pk) for r in results}
+        # Older hook stdout is retained before the Crawl. Compare the final
+        # records by UUID so missing results cannot silently pass this check.
+        saved = {r["id"]: r for r in records if r.get("type") == "ArchiveResult" and r.get("id") in canonical}
+        assert saved.keys() == canonical
+
+        # Read the real, pre-seal stdout records. The browser preview and URL
+        # parsers need named files immediately. Neither should be held up
+        # while the hook inventories side files or a sibling's whole tree.
+        early = {}
+        for record in records:
+            if record.get("type") == "Crawl":
+                break
+            if record.get("type") == "ArchiveResult" and record.get("status") == "succeeded":
+                early[record["plugin"]] = {entry["path"] for entry in record.get("output_files", [])}
+        assert early["screenshot"] == {"screenshot.png"}
+        assert early["dom"] == {"output.html"}
+        assert len(early["responses"]) == 1
+        assert early["responses"] < set(results.get(plugin="responses").output_files)
+        assert "screenshot.json" in results.get(plugin="screenshot").output_files
+        for result in results:
+            assert saved[str(result.pk)].get("output_files", {}) == result.output_files
+            if result.plugin == "chrome":
+                for path, metadata in result.output_files.items():
+                    file = directory / "chrome" / path.removeprefix("chrome/")
+                    assert file.stat().st_size == metadata["size"]
+        screenshot = results.get(plugin="screenshot", status="succeeded")
+        assert screenshot.process_id
+        assert File.objects.filter(snapshot=snapshot, archiveresult=screenshot, process_id=screenshot.process_id).exists()
+        assert not File.objects.filter(snapshot=snapshot, archiveresult=screenshot).exclude(process_id=screenshot.process_id).exists()
+        # The migration leaves existing files in place. A backfill must
+        # populate the producer even if size and MIME already match.
+        captured = File.objects.filter(snapshot=snapshot, archiveresult=screenshot)
+        captured_ids = set(captured.values_list("pk", flat=True))
+        captured.update(process_id=None)
+    run_archivebox_cmd(["update", "--storage", "backfill"], cwd=root, env=env, check=True)
+    with use_archivebox_db(root):
+        assert set(captured.filter(process_id=screenshot.process_id).values_list("pk", flat=True)) == captured_ids
+
+    restored = root / "restored"
+    restored.mkdir()
+    run_archivebox_cmd(["init", "--quick"], cwd=restored, env=env, check=True)
+    shutil.copytree(root / "archive/users", restored / "archive/users", symlinks=True, dirs_exist_ok=True)
+    first_pass = None
+    for attempt in range(2):
+        run_archivebox_cmd(["update", "--rescan", "--migrate-only"], cwd=restored, env=env, check=True)
+        run_archivebox_cmd(["update", "--storage", "backfill"], cwd=restored, env=env, check=True)
+        with use_archivebox_db(restored):
+            results = ArchiveResult.objects.filter(snapshot_id=snapshot.pk)
+            assert {str(r.pk) for r in results} == canonical
+            # A fresh collection has no matching machine process. Keep the
+            # original Process receipt in JSONL without inventing a local run.
+            imported = results.get(pk=screenshot.pk)
+            imported_files = File.objects.filter(archiveresult=imported)
+            assert imported_files.count() == len(captured_ids)
+            assert imported.process_id is None
+            assert not imported_files.exclude(process_id=None).exists()
+            restored_index = restored / index.relative_to(root)
+            records = [json.loads(line) for line in restored_index.read_text().split("\n") if line]
+            assert any(r.get("id") == str(screenshot.pk) and r.get("process_id") == str(screenshot.process_id) for r in records)
+            assert any(r.get("type") == "Process" and r.get("id") == str(screenshot.process_id) for r in records)
+            files = {
+                name: (pk, size, mime)
+                for name, pk, size, mime in File.objects.filter(snapshot_id=snapshot.pk).values_list("path", "pk", "size", "mimetype")
+            }
+            assert files
+            for name, (_, size, mime) in files.items():
+                assert (restored / "archive" / name).stat().st_size == size
+            for result in results:
+                for key, info in result.output_files.items():
+                    path = result.output_file_path(key, output_file_map=result.output_files)
+                    name = (directory / path).relative_to(root / "archive").as_posix()
+                    if name in files:
+                        assert files[name][1:] == (info["size"], info["mimetype"])
+            if attempt:
+                assert files == first_pass
+            else:
+                first_pass = files

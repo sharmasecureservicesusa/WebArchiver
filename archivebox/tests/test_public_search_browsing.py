@@ -1,9 +1,12 @@
+import json
 from urllib.parse import urlencode
 from datetime import datetime, timezone
 
 import pytest
 from asgiref.sync import async_to_sync
 from django.core.cache import caches
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 
 from archivebox.core.models import Folder, Snapshot
 from archivebox.machine.models import Machine
@@ -36,7 +39,7 @@ def test_public_date_search_paginates_without_stream_cache(client, crawl):
     snapshots = [
         Snapshot.objects.create(
             crawl=crawl,
-            url=f"https://date.example/{i}",
+            url=f"https://sqlite.org/{i}",
             timestamp=str(1900101000 + i),
             bookmarked_at=datetime(2025 if i == 0 else 2026, 1, 1, 0, i, tzinfo=timezone.utc),
             config={"PERMISSIONS": "private" if i == 52 else "public"},
@@ -80,7 +83,7 @@ def test_public_completed_search_pages_expiry_and_scope(client, crawl):
     rows = Snapshot.objects.bulk_create(
         [
             Snapshot(
-                url=f"https://paging.example/{i}",
+                url=f"https://docs.python.org/{i}",
                 title=f"Paging {i}",
                 timestamp=str(1900100000 + i),
                 crawl=crawl,
@@ -89,12 +92,22 @@ def test_public_completed_search_pages_expiry_and_scope(client, crawl):
             for i in range(65)
         ],
     )
-    private = Snapshot.objects.create(url="https://paging.example/private", crawl=crawl, config={"PERMISSIONS": "private"})
-    params = {"q": "paging.example", "search_mode": "meta"}
+    private = Snapshot.objects.create(url="https://docs.python.org/private", crawl=crawl, config={"PERMISSIONS": "private"})
+    params = {"q": "docs.python.org", "search_mode": "meta"}
     complete(client, params)
-    first = client.get("/public/", params, HTTP_HOST=HOST)
+    with CaptureQueriesContext(connection) as queries:
+        first = client.get("/public/", params, HTTP_HOST=HOST)
     assert first.status_code == 200
+    assert not any("COUNT(" in query["sql"].upper() and "core_snapshot" in query["sql"] for query in queries)
     assert len(first.context["object_list"]) == 50
+    assert first.context["page_obj"].has_next()
+    assert first.context["public_snapshot_count"] is None
+    assert b"data-pagination-pending" in first.content
+    # Stream totals can go stale after an edit. Only an explicit footer
+    # request should recount this search against the current visible rows.
+    footer = client.get("/public/", params, HTTP_HOST=HOST, HTTP_X_ARCHIVEBOX_SEARCH_FRAGMENT="pagination")
+    assert footer.status_code == 200
+    assert b'data-total="65" data-pages="2"' in footer.content
     assert not first.context["public_search_stream_pending"]
     assert b"const initialForm =" not in first.content
     assert b"document.addEventListener('submit', streamPublicSnapshotSearch)" in first.content
@@ -102,6 +115,7 @@ def test_public_completed_search_pages_expiry_and_scope(client, crawl):
     assert second.status_code == 200
     assert second.context["page_obj"].number == 2
     assert len(second.context["object_list"]) == 15
+    assert second.context["public_snapshot_count"] == 65
     found = [row.pk for row in first.context["object_list"]] + [row.pk for row in second.context["object_list"]]
     assert len(set(found)) == 65
     assert set(found) == {row.pk for row in rows}
@@ -119,7 +133,7 @@ def test_public_completed_search_pages_expiry_and_scope(client, crawl):
         assert [row.pk for row in switched.context["object_list"]] == [row.pk for row in second.context["object_list"]]
         assert b"const initialForm =" not in switched.content
     folder = Folder.objects.create(name="Other public scope")
-    Snapshot.objects.create(url="https://unrelated.example/", crawl=crawl, folder=folder, config={"PERMISSIONS": "public"})
+    Snapshot.objects.create(url="https://archive.org/", crawl=crawl, folder=folder, config={"PERMISSIONS": "public"})
     scoped = client.get("/public/", {**params, "folder": str(folder.pk)}, HTTP_HOST=HOST)
     assert scoped.status_code == 200
     assert scoped.context["public_search_stream_pending"]
@@ -144,6 +158,28 @@ def test_public_completed_search_pages_expiry_and_scope(client, crawl):
     assert len(url_page.context["object_list"]) == 15
     assert not url_page.context["public_search_stream_pending"]
     assert b"const initialForm =" not in url_page.content
+
+    # The browser's stream needs only the first page and one lookahead.
+    # A later permission change must be reflected in the independent footer.
+    stream = client.get(
+        "/public/search-stream/",
+        {**params, "search_url": "/public/?" + urlencode(params)},
+        HTTP_HOST=HOST,
+        headers={"X-ArchiveBox-Search-Page": "first", "X-ArchiveBox-Search-Fragments": "1"},
+    )
+
+    async def fragments():
+        return [json.loads(line.split(b" ", 1)[1]) async for line in stream.streaming_content if line.startswith((b"first ", b"rows "))]
+
+    parts = async_to_sync(fragments)()
+    assert "data-pagination-pending" not in parts[0]["html"]
+    assert parts[-1]["done"] and parts[-1]["count"] == 51
+    assert "data-pagination-pending" in parts[-1]["html"]
+    assert 'data-total="51"' not in parts[-1]["html"]
+    rows[-1].config = {"PERMISSIONS": "private"}
+    rows[-1].save(update_fields=["config"])
+    footer = client.get("/public/", params, HTTP_HOST=HOST, HTTP_X_ARCHIVEBOX_SEARCH_FRAGMENT="pagination")
+    assert b'data-total="64" data-pages="2"' in footer.content
 
 
 def test_public_cache_key_preserves_membership_scope(client):
@@ -173,7 +209,7 @@ def test_public_search_actual_http_next_and_expired_page(live_server, client, cr
     rows = Snapshot.objects.bulk_create(
         [
             Snapshot(
-                url=f"https://http-pages.example/item/{i:03}/",
+                url=f"https://www.djangoproject.com/item/{i:03}/",
                 timestamp=str(1900500000 + i),
                 crawl=crawl,
                 config={"PERMISSIONS": "public"},
@@ -183,7 +219,7 @@ def test_public_search_actual_http_next_and_expired_page(live_server, client, cr
     )
     session = requests.Session()
     session.headers["Host"] = f"archivebox.localhost:{urlsplit(live_server.url).port}"
-    params = {"q": "http-pages.example", "search_mode": "meta"}
+    params = {"q": "www.djangoproject.com", "search_mode": "meta"}
     path = "/public/?" + urlencode(params)
     initial = session.get(live_server.url + path, timeout=20)
     assert initial.status_code == 200
@@ -228,8 +264,8 @@ def test_public_search_actual_http_next_and_expired_page(live_server, client, cr
 
 def test_fragment_cursor_rechecks_public_page_before_retaining_rows(client, crawl):
     Machine.from_json({"config": {"PUBLIC_INDEX": True}})
-    first = Snapshot.objects.create(crawl=crawl, title="Before", url="https://cursor.example/1", config={"PERMISSIONS": "public"})
-    params = {"q": "domain:cursor.example"}
+    first = Snapshot.objects.create(crawl=crawl, title="Before", url="https://news.ycombinator.com/1", config={"PERMISSIONS": "public"})
+    params = {"q": "domain:news.ycombinator.com"}
     headers = {"X-ArchiveBox-Search-Fragment": "rows", "X-ArchiveBox-Search-Rows": "start"}
     initial = client.get("/public/", params, headers=headers, HTTP_HOST=HOST)
     assert f'data-snapshot-id="{first.pk}"' in initial.text
@@ -238,7 +274,7 @@ def test_fragment_cursor_rechecks_public_page_before_retaining_rows(client, craw
     assert unchanged["X-ArchiveBox-Search-Retained"] == "1" and "data-snapshot-id=" not in unchanged.text
     first.config["PERMISSIONS"] = "private"
     first.save(update_fields=["config"])
-    second = Snapshot.objects.create(crawl=crawl, title="After", url="https://cursor.example/2", config={"PERMISSIONS": "public"})
+    second = Snapshot.objects.create(crawl=crawl, title="After", url="https://news.ycombinator.com/2", config={"PERMISSIONS": "public"})
     changed = client.get("/public/", params, headers=headers, HTTP_HOST=HOST)
     assert changed["X-ArchiveBox-Search-Retained"] == "0"
     assert f'data-snapshot-id="{second.pk}"' in changed.text and f'data-snapshot-id="{first.pk}"' not in changed.text

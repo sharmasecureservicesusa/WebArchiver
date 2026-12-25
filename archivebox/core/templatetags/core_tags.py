@@ -19,7 +19,7 @@ from django.utils.safestring import mark_safe
 from django.utils.text import Truncator
 
 from archivebox.config import CONSTANTS
-from archivebox.core.permissions import render_permission_icon
+from archivebox.core.permissions import can_manage_sharing, render_permission_icon
 from archivebox.core.tag_colors import tag_color_style
 from archivebox.misc.logging_util import printable_filesize
 from archivebox.misc.serve_static import CODE_PREVIEW_EXTS
@@ -40,12 +40,24 @@ from archivebox.plugins.discovery import (
     get_plugin_icon,
     get_plugin_icon_sprite,
     get_plugin_name,
+    get_plugin_presentation_module,
     get_plugin_template,
     plugin_card_is_interactive,
     plugin_has_custom_full_response,
 )
 
 register = template.Library()
+register.filter(can_manage_sharing)
+
+
+@register.simple_tag
+def password_signup_enabled(request):
+    # Use the same policy as the signup view, including startup settings.
+    from allauth.account.adapter import get_adapter
+
+    return get_adapter(request).is_open_for_signup(request)
+
+
 register.filter("permission_icon", render_permission_icon)
 register.filter("plugin_card_is_interactive", plugin_card_is_interactive)
 register.filter("tag_color_style", tag_color_style)
@@ -153,12 +165,19 @@ def folder_display_name(name: str) -> tuple[str, str]:
 
 
 @register.filter
-def plugin_has_full_preview(result) -> bool:
-    """Match the generic preview route's installed full-template selection."""
+def plugin_has_full_preview(result, path: str) -> bool:
+    """Match the installed full viewer for this exact card output."""
     if not result or result.status != "succeeded":
         return False
     plugin = get_plugin_name(result.plugin)
-    return bool(get_plugin_template(plugin, "full", fallback=False)) and not plugin_has_custom_full_response(plugin)
+    if not get_plugin_template(plugin, "full", fallback=False):
+        return False
+    if plugin_has_custom_full_response(plugin):
+        # Custom renderers select individual outputs. Only declare the installed
+        # viewer for a matching path, never raw files from the same plugin.
+        matches = getattr(get_plugin_presentation_module(plugin), "is_replay_target", None)
+        return callable(matches) and matches(path)
+    return True
 
 
 # Preview cards are clipped windows onto their content, never scroll areas.
@@ -235,30 +254,92 @@ def plugin_ui(context, plugin: str, slot: str | None = None):
 
 
 @register.simple_tag(takes_context=True)
+def snapshot_viewer_results(context, cl):
+    """Keep actions, rows and the next link on the same authorized page."""
+    from django.utils.translation import gettext
+
+    # The parent template unwinds its context before ASGI asks for the next
+    # chunk. Preserve the already-issued CSRF token and request-bound forms.
+    values = context.flatten()
+    panel = context.template.engine.get_template("admin/change_list_panel.html#changelist_results")
+
+    def render():
+        cl.load_snapshot_results(values["request"])
+        values["selection_note"] = gettext("0 of %(cnt)s selected") % {"cnt": len(cl.result_list)}
+        return panel.render(template.Context(values))
+
+    if defer := context.get("defer_viewer_form"):
+        return mark_safe(defer(render))
+    return mark_safe(render())
+
+
+@register.simple_tag(takes_context=True)
 def snapshot_list(context, page):
     """Render only the selected mode. Streamed pages supply just the new rows."""
     cl = context["cl"]
+    if page is cl and cl.snapshot_view_plugin and cl.snapshot_cached_rows is not None:
+        if defer := context.get("defer_snapshot_rows"):
+            # One snapshot can expand into hundreds of cards. Insert the
+            # finished HTML once, outside the nested admin template joins.
+            return mark_safe(defer(lambda: cl.snapshot_cached_rows))
+        return mark_safe(cl.snapshot_cached_rows)
     mode = cl.snapshot_views[cl.snapshot_view]
     source = mode["template"].read_text()
     compiled = _compiled_plugin_template(template.Engine.get_default(), source)
     with context.push(page=page, streaming=page is not cl):
-        return mark_safe(compiled.render(context))
+        html = compiled.render(context)
+    if page is cl and cl.snapshot_view_plugin and cl.snapshot_page_key and len(html) <= 2 * 1024 * 1024:
+        from archivebox.core.snapshot_list_cache import save_snapshot_list
+
+        save_snapshot_list(cl.snapshot_page_key, (cl.snapshot_page_ids, html, [obj.modified_at for obj in cl.result_list]))
+    return mark_safe(html)
+
+
+@register.simple_tag(takes_context=True, name="snapshot_related_files")
+def snapshot_related_files_tag(context, page, plugins):
+    """Keep one row per snapshot, including captures without structured files."""
+    from archivebox.core.list_results_util import snapshot_related_files
+
+    snapshots = list(page.result_list)
+    links = snapshot_related_files(snapshots, plugins.split(","), context, media=True)
+    return [{"snapshot": obj, "related_files": json.dumps(links.get(obj.pk, {}))} for obj in snapshots]
 
 
 @register.simple_tag(takes_context=True)
-def snapshot_files(context, page, *, filetype=None, order_by="path", per_snapshot=None):
+def snapshot_files(context, page, *, filetype=None, order_by="path", per_snapshot=None, related=""):
     """Batch metadata once, retaining native search order and deterministic ties."""
-    from archivebox.core.list_results_util import snapshot_output_files
+    from archivebox.core.list_results_util import snapshot_output_files, snapshot_related_files
     from archivebox.plugins.cards import file_references
 
     key = order_by.removeprefix("-")
     if key not in ("path", "size"):
         raise ValueError("Order snapshot files by path or size")
     selected = []
-    for snapshot, files in snapshot_output_files(page.result_list, filetype=filetype):
-        candidates = sorted(file_references(snapshot, files, context), key=lambda item: item["path"])
-        candidates.sort(key=lambda item: item[key], reverse=order_by.startswith("-"))
-        selected.extend({**item, "snapshot": snapshot} for item in candidates[:per_snapshot])
+    outputs = snapshot_output_files(page.result_list, filetype=filetype)
+    links = snapshot_related_files([obj for obj, files in outputs if files], related.split(","), context) if related else {}
+    for snapshot, files in outputs:
+        candidates = list(file_references(snapshot, files, context, largest_only=per_snapshot == 1 and order_by == "-size"))
+        if len(candidates) > 1:
+            candidates.sort(key=lambda item: item["path"])
+            if key != "path" or order_by.startswith("-"):
+                candidates.sort(key=lambda item: item[key], reverse=order_by.startswith("-"))
+        if not candidates:
+            continue
+        extras = {"snapshot": snapshot}
+        files = links.get(snapshot.pk, {})
+        if filetype == "paper":
+            # One snapshot can have many papers. Use read-only badges to
+            # avoid submitting multiple tag editors for the same snapshot.
+            extras["date"] = page.model_admin.created_at_display(snapshot)
+            extras["tags"] = page.model_admin.tags_badges(snapshot)
+            extras["works"] = files.get("citationgraph/works.json")
+            for item in candidates:
+                item["thumbnail"] = files.get(f"pdftoppm/{item['path']}.png")
+        elif related:
+            # The native search stream discards script tags, including
+            # json_script. Use an autoescaped data attribute on the snapshot.
+            extras["related_files"] = json.dumps(files)
+        selected.extend({**item, **extras} for item in candidates[:per_snapshot])
     return selected
 
 
@@ -535,6 +616,10 @@ def _build_snapshot_preview_url(
     if not (_is_text_preview_path(path) or _is_image_preview_path(path) or has_plugin_preview):
         return url
     separator = "&" if "?" in url else "?"
+    # A card can reference a file saved by another plugin. In that case
+    # preview the file itself, leaving the owning card's gallery distinct.
+    if plugin and len(path_parts) > 1 and get_plugin_name(path_parts[0]) != plugin:
+        return f"{url}{separator}preview=1&raw=1"
     return f"{url}{separator}preview=1"
 
 
@@ -637,7 +722,7 @@ def compact_count(value: int | str | None) -> str:
 
 
 @register.inclusion_tag("admin/snapshots_grid.html", takes_context=True, name="snapshots_grid")
-def result_list(context, cl):
+def result_list(context, cl, *, filetype=None):
     """Render the first grid cards from the same hydrated page as the rest."""
     from django.template.loader import render_to_string
 
@@ -646,6 +731,23 @@ def result_list(context, cl):
     request = context.get("request")
     config = request.__dict__.get("archivebox_config") if request is not None else context.get("CONFIG")
     results = cl.result_list
+    outputs = {}
+    seo = {}
+    if filetype == "article":
+        from archivebox.core.list_results_util import snapshot_articles, snapshot_related_files
+
+        outputs = snapshot_articles(results)
+        results = [obj for obj in results if obj.pk in outputs]
+        # The list only needs declared preview URLs. Read saved metadata on
+        # demand in the browser so offscreen cards never touch archive storage.
+        for pk, files in snapshot_related_files(results, ("seo",), context).items():
+            seo[pk] = {
+                "metadata": files.get("seo/seo.json"),
+                "jsonld": files.get("seo/jsonld.json"),
+                "image": next((url for path, url in files.items() if path.startswith("seo/featured-image.")), None),
+            }
+        # Plugin views normally skip the standard grid's favicon and progress batch.
+        cl.attach_archiveresult_summaries(results, grid=True)
     if config is not None:
         for obj in results:
             obj._runtime_config = config
@@ -654,6 +756,8 @@ def result_list(context, cl):
         return [
             {
                 "snapshot": obj,
+                "output": outputs.get(obj.pk),
+                "seo": seo.get(obj.pk),
                 "date": cl.model_admin.created_at_display(obj),
                 "tags": cl.model_admin.tags_inline(obj),
                 "status": cl.model_admin.status_with_progress(obj) if obj.status != "sealed" else "",
@@ -706,6 +810,55 @@ def _machine_health_stats() -> dict:
     return stats
 
 
+@register.simple_tag
+def admin_migration_notice(request, defer_layout=False):
+    from django.db import DatabaseError
+    from archivebox.misc.checks import migration_notice
+
+    if request.user.is_staff:
+        try:
+            read_only = bool(getattr(request, "migration_warning", ""))
+            status = migration_notice(read_only=read_only, admin=True, defer_layout=defer_layout)
+            from archivebox.progressmonitor.collection import collection_summary
+
+            # Reuse the live header's totals. Never start an aggregate while
+            # even an ordinary SELECT might queue behind DDL.
+            summary = (collection_summary(request.user, refresh=not read_only) or {}) if request.user.is_superuser else {}
+            status["nodes"] = summary.get("nodes", {})
+            fs = summary.get("migration") or {}
+            stages = []
+            if status.get("updating"):
+                stages.append(dict(label="DB is migrating", running=True, meter="Database migration", sample=status.copy()))
+            elif read_only and not status.get("schema"):
+                stages.append(dict(label="Database", value=status["db"]))
+
+            # The indexed endpoints supersede a cached sample from before
+            # completion. During DDL only cached endpoints are safe to read.
+            versions = status.get("versions") or fs.get("layouts")
+            target = status["target"]
+            if versions and versions not in ("empty", target):
+                filesystem = dict(
+                    label="Filesystem",
+                    source=versions.removesuffix("–" + target),
+                    value=target,
+                    detail=status["layouts"],
+                    filesystem=True,
+                )
+                if read_only and fs:
+                    fs = {**fs, "rate": None}
+                if status.get("schema") or fs:
+                    filesystem.update(label="FS is migrating" if fs.get("rate") else "FS pending", running=bool(fs.get("rate")))
+                    if fs or request.user.is_superuser:
+                        filesystem.update(meter="Filesystem migration", sample=fs)
+                stages.append(filesystem)
+            status["stages"] = stages
+            return status
+        except (DatabaseError, OSError):
+            # A concurrent schema change can interrupt the version lookup.
+            pass
+    return ""
+
+
 @register.inclusion_tag("system_warnings_banner.html", takes_context=True)
 def system_warnings_banner(context):
     """Render the top-of-page warning banner for one of the conditions below,
@@ -726,11 +879,26 @@ def system_warnings_banner(context):
        (the kernel's own sustained-load EMA, so no rolling buffer of ours is
        needed).
 
-    Config/security warnings come first because they affect correctness +
+    A read-only upgrade takes priority on every page. Otherwise,
+    config/security warnings come first because they affect correctness +
     security and need explicit operator action; host-health warnings come
     after and reuse ``machine.detect.get_host_stats`` (the same function that
     populates the Machine admin page), cached for 30s.
     """
+    if warning := getattr(context.get("request"), "migration_warning", ""):
+        from django.db import DatabaseError
+        from archivebox.misc.checks import migration_counters
+        from archivebox.misc.db import migration_in_progress
+
+        # Reuse the admin bar's sample. Public pages only need the ETA,
+        # never migration names, hostnames, row counts or snapshot queries.
+        status = context.get("migration_notice")
+        if not status:
+            try:
+                status = migration_counters(migration_in_progress(details=True))
+            except (DatabaseError, OSError):
+                status = {}
+        return {"mode": "read_only", "warning": warning, "eta": status.get("eta")}
     if context.get("first_admin_setup"):
         return {"mode": ""}
 
@@ -818,15 +986,25 @@ def snapshot_base_url(context, snapshot) -> str:
 
 
 @register.simple_tag(takes_context=True)
-def snapshot_detail_url(context, snapshot) -> str:
-    """Keep the trusted snapshot detail page on web.*, not the replay host."""
+def snapshot_detail_url(context, snapshot, output=None) -> str:
+    """Use the live detail route or the exported index for offline captures."""
     if context.get("STATIC_EXPORT"):
         return _snapshot_url_for_context(context, snapshot, "index.html")
-    return build_snapshot_detail_url(
-        snapshot.archive_path_from_db,
-        request=context.get("request"),
-        config=context.get("CONFIG"),
-    )
+    # Playlists and threads can repeat the same detail URL many times.
+    # Share the normal list's per-request cache across all their entries.
+    cl = context.get("cl")
+    if getattr(cl, "snapshot_views", None):
+        url = cl.model_admin.get_snapshot_view_url(snapshot)
+    else:
+        url = build_snapshot_detail_url(snapshot, request=context.get("request"), config=context.get("CONFIG"))
+    # snapshot_results defers potentially large text outputs. Only a link to a
+    # specific result needs its declared path before embed_path falls back to
+    # another file in the manifest (e.g. a README instead of the repository).
+    if output and "output_str" in output.get_deferred_fields():
+        output.refresh_from_db(fields=["output_str"])
+    if output and (path := output.embed_path()):
+        return f"{url}?header=collapsed#{quote(path)}"
+    return url
 
 
 @register.simple_tag(takes_context=True)
@@ -1369,9 +1547,9 @@ def _viewer_template(source, context):
     return re.sub(r"<script(?=[\s>])", '<script nonce="{{ request.archivebox_viewer_nonce }}"', source, flags=re.I)
 
 
-def render_plugin_full_document(snapshot, rel_path, result, *, output_url, snapshot_details_url, context=None, fallback=False):
+def render_plugin_full_document(snapshot, rel_path, result, *, output_url, snapshot_details_url, context=None, fallback=False, plugin=None):
     """Render the installed full template for either live or portable previews."""
-    plugin = get_plugin_name(result.plugin) if result else Path(rel_path).parts[0]
+    plugin = plugin or (get_plugin_name(result.plugin) if result else Path(rel_path).parts[0])
     source = get_plugin_template(plugin, "full", fallback=fallback)
     if not source:
         return ""
@@ -1844,7 +2022,8 @@ def api_token(context) -> str:
 
     request = context.get("request")
     user = request.user
-    if not user or not user.is_authenticated:
+    # Even rendering the admin can otherwise insert a new API token.
+    if not user or not user.is_authenticated or getattr(request, "migration_warning", ""):
         return ""
 
     cached = getattr(request, "_template_api_token", None)

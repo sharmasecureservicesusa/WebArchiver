@@ -44,8 +44,12 @@ window.archiveboxLoadPagination = async () => {
   if (!current) return;
   current.removeAttribute('data-pagination-pending');
   const url = location.pathname + location.search;
+  // Let the initial rows paint before competing for an HTTP worker. A new
+  // search may already have replaced this footer while the browser was busy.
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  if (!current.isConnected || location.pathname + location.search !== url) return;
   try {
-    const response = await fetch(url, {headers: {'X-ArchiveBox-Search-Fragment': 'pagination'}});
+    const response = await fetch(url, {headers: {'X-ArchiveBox-Search-Fragment': 'pagination'}, priority: 'low'});
     if (!response.ok || response.redirected) return;
     const template = document.createElement('template');
     template.innerHTML = await response.text();
@@ -99,6 +103,10 @@ document.addEventListener('DOMContentLoaded', () => {
     let editorVersion = 0;
     async function openFolder(button) {
       const version = ++editorVersion;
+      // The same dialog also handles new folders and moves. Never show
+      // the previous folder's owner while loading the next editor.
+      const owner = dialog.querySelector('#folder-owner');
+      owner.replaceChildren();
       dialog.querySelector('.folder-rule-layout').hidden = true;
       dialog.querySelector('.folder-options').hidden = true;
       dialog.classList.remove('has-rules');
@@ -141,6 +149,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!response.ok) throw new Error('Could not load folder rules.');
         const schema = await response.json();
         if (!dialog.open || version !== editorVersion) return;
+        if (!moving && schema.owner_html) owner.innerHTML = schema.owner_html;
         setupRules(schema, button.dataset.smart === 'true', version);
         folderForm.querySelector('[type=submit]').disabled = false;
       } catch (error) {
@@ -231,8 +240,10 @@ document.addEventListener('DOMContentLoaded', () => {
         while (members.length>2) members.splice(0,2,{op:node.op,rules:members.slice(0,2)});
         return {...node,rules:members};
       }
-      const {limit: savedLimit, sort: savedSort, query: savedQuery = '', ...predicate} = schema.rules || {};
-      let limit = savedLimit ?? '', sort = savedSort || '-created_at';
+      const {limit: savedLimit, sort: savedSort, viewer: savedViewer, query: savedQuery = '', ...predicate} = schema.rules || {};
+      let limit = savedLimit ?? '', sort = savedSort || '-created_at', viewer = savedViewer || '';
+      dialog.dataset.viewer = viewer;
+      const viewerFilter = dialog.querySelector('.folder-viewer-filter');
       const queryInput = folderForm.elements.folder_query;
       const advanced = layout.querySelector('.folder-advanced');
       let rules = predicate.field || predicate.op ? normalize(predicate) : null;
@@ -285,6 +296,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const options = {...(limit !== '' ? {limit:Number(limit)} : {}), ...(sort !== '-created_at' ? {sort} : {})};
         const query = queryInput.value.trim();
         const predicate = {...(rules ? compact(rules) : {}), ...(query ? {query} : {})};
+        // Keep the viewer's filter separate so switching never edits the
+        // user's expression, even if it contains the same term or an OR.
+        if (viewer) options.viewer = viewer;
+        const filter = schema.viewers[viewer]?.query;
+        viewerFilter.hidden = !filter;
+        viewerFilter.querySelector('code').textContent = filter || '';
+        viewerFilter.querySelector('.boolean').hidden = !query && !rules;
         folderForm.elements.rules.value = kind.value === 'smart' ? JSON.stringify({...predicate, ...options}) : '';
         schedulePreview(delay);
       }
@@ -518,6 +536,8 @@ document.addEventListener('DOMContentLoaded', () => {
           const maximum=input('number',limit,'Limit',value => limit=value);
           maximum.required=false;maximum.min='1';maximum.step='1';maximum.inputMode='numeric';maximum.placeholder='No limit';
           option('Limit',maximum);
+          const viewers = Object.entries(schema.viewers).map(([key, view]) => [key, view.title]);
+          option('Viewer', select([['', 'Default'], ...viewers], viewer, 'Viewer', value => viewer=value));
         }
         serialize();
       }
@@ -672,7 +692,15 @@ document.addEventListener('DOMContentLoaded', () => {
           dialog.close();
         } else {
           dialog.close();
-          location.reload();
+          // A temporary switch in the library must not mask a newly saved
+          // viewer when editing the folder that's already open.
+          const current = new URL(location.href);
+          const selected = dialog.querySelector('[aria-label="Viewer"]');
+          if (selected && selected.value !== dialog.dataset.viewer && current.searchParams.get('folder') === result.id) {
+            current.searchParams.delete('view');
+            current.searchParams.delete('p');
+            location.replace(current.href);
+          } else location.reload();
         }
       } catch (error) {dialog.querySelector('.folder-form-error').textContent = error.message;}
       finally {save.disabled = false;}
@@ -698,6 +726,28 @@ document.addEventListener('DOMContentLoaded', () => {
         [menu.querySelector('[data-entry-delete-tag]'), 'deleteTagUrl'],
         [menu.querySelector('[data-entry-delete-snapshots]'), 'deleteSnapshotsUrl'],
       ];
+      const share = menu.querySelector('[data-sidebar-share]');
+      share?.addEventListener('click', async event => {
+        // The same click must not dismiss the dialog it just opened.
+        event.stopPropagation();
+        // Tags and domains reuse one menu across dynamically loaded rows.
+        // Use its current trigger, never the active search or its result IDs.
+        const row = button.closest('.library-entry, .folder-row');
+        const link = row?.querySelector('a.library-link');
+        if (!link) return;
+        if (share.hasAttribute('data-copy-view')) {
+          const label = share.querySelector('.folder-menu-label');
+          try {
+            await navigator.clipboard.writeText(link.href);
+            label.textContent = 'Copied';
+          } catch {
+            window.prompt('Copy link', link.href);
+          }
+          return;
+        }
+        menu.hidePopover();
+        button.dispatchEvent(new CustomEvent('archivebox:share', {bubbles:true, detail:{share, link}}));
+      });
       const deleteSeparator = menu.querySelector('[data-entry-delete-separator]');
       function activate(trigger) {
         button.setAttribute('aria-expanded', 'false');
@@ -769,7 +819,14 @@ document.addEventListener('DOMContentLoaded', () => {
           if (generation === removalGeneration) removal.querySelector('.folder-menu-label').textContent = 'Could not check folder';
         }
       }
+      // Checking whether a smart folder can be deleted can run its whole
+      // saved search. Do that only when the user chooses removal.
       removal?.addEventListener('click', async event => {
+        if (!removal.dataset.action) {
+          event.preventDefault();
+          await refreshRemoval();
+          return;
+        }
         if (removal.dataset.action === 'snapshots') return;
         event.preventDefault();
         if (removal.dataset.action !== 'folder') return;
@@ -811,7 +868,11 @@ document.addEventListener('DOMContentLoaded', () => {
         button.setAttribute('aria-expanded', String(open));
         button.closest('.library-entry')?.classList.toggle('has-open-menu', open);
         if (open) {
-          refreshRemoval();
+          if (removal) {
+            removal.setAttribute('aria-disabled', 'false');
+            removal.querySelector('.folder-menu-label').textContent = 'Delete…';
+          }
+          if (share?.hasAttribute('data-copy-view')) share.querySelector('.folder-menu-label').textContent = 'Copy link';
           positionMenu();
           menu.setAttribute('data-positioned', '');
           // Keep the first focused item visible when a tall menu is reopened.
@@ -820,6 +881,12 @@ document.addEventListener('DOMContentLoaded', () => {
           window.addEventListener('resize', positionMenu);
           window.addEventListener('scroll', positionMenu, true);
         } else {
+          if (removal) {
+            removal.removeAttribute('href');
+            removal.dataset.action = '';
+            removal.setAttribute('aria-disabled', 'false');
+            removal.querySelector('.folder-menu-label').textContent = 'Delete…';
+          }
           removalGeneration++;
           window.removeEventListener('resize', positionMenu);
           window.removeEventListener('scroll', positionMenu, true);

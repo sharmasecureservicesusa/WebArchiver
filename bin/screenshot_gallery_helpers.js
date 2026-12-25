@@ -217,7 +217,7 @@ async function liveProgressState(readyOnly = false, rejectedFrameUrl = '') {
       && element.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2));
   };
   const monitor = document.querySelector('#progress-monitor[data-progress-scope="snapshot"]');
-  const panel = monitor?.querySelector('.screencast-panel.visible[data-mode="frame"]');
+  const panel = monitor?.querySelector('.screencast-panel.visible');
   const img = panel?.querySelector('.screencast-frame img');
   const src = img?.currentSrc || '';
   const snapshotId = monitor
@@ -231,7 +231,8 @@ async function liveProgressState(readyOnly = false, rejectedFrameUrl = '') {
     progressMonitorVisible: visible(monitor),
     progressDetailsVisible: visible(monitor?.querySelector('.progress-content')),
     snapshotId,
-    snapshotStarted: Boolean(snapshot?.querySelector('.status-badge.started')),
+    // The live card omits its redundant "started" badge.
+    snapshotStarted: snapshot?.dataset.status === 'started',
     runningExtractors: [...(snapshot?.querySelectorAll('.extractor-badge.started') || [])]
       .filter((element) => visible(element, false)).length,
     screencastVisible: visible(panel) && visible(img),
@@ -582,13 +583,13 @@ async function takeScreenshot() {
       progressCrawls: document.querySelectorAll('#progress-monitor .crawl-item').length,
       progressSnapshots: document.querySelectorAll('#progress-monitor .snapshot-item').length,
       screencastVisible: Boolean(document.querySelector('#progress-monitor .screencast-panel.visible')),
-      screencastPlaceholderVisible: Boolean(document.querySelector('#progress-monitor .screencast-panel.visible .screencast-placeholder')),
+      screencastPlaceholderVisible: Boolean(document.querySelector('#progress-monitor .screencast-panel.visible .screencast-placeholder:not([hidden])')),
       screencastImageLoaded: (() => {
-        const img = document.querySelector('#progress-monitor .screencast-panel.visible img');
+        const img = document.querySelector('#progress-monitor .screencast-panel.visible .screencast-frame img');
         return Boolean(img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0);
       })(),
       screencastImageSize: (() => {
-        const img = document.querySelector('#progress-monitor .screencast-panel.visible img');
+        const img = document.querySelector('#progress-monitor .screencast-panel.visible .screencast-frame img');
         return img ? `${img.naturalWidth}x${img.naturalHeight}` : '';
       })(),
       addForm: Boolean(document.querySelector('#add-form')),
@@ -1259,7 +1260,14 @@ async function prepareDomain(page, adminBaseUrl, homeUrl) {
   await fill('#id_timeout_minutes', '30');
   await page.click('#siteclone-form .url-filter-patterns > summary');
   const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  await fill('#id_url_filters_allowlist', `^(?:${[homeUrl, nextUrl].map(escapeRegex).join('|')})$`);
+  // The submitted allowlist is hidden. Edit its Regex tab so the native
+  // composer updates both the submitted value and the More options link.
+  const allowlist = `^(?:${[homeUrl, nextUrl].map(escapeRegex).join('|')})$`;
+  await page.click('#id_url_filters_allowlist_regex_tab');
+  await fill('#id_url_filters_allowlist_regex [data-rule-regex]', allowlist);
+  if (await page.$eval('#id_url_filters_allowlist', input => input.value) !== allowlist) {
+    throw new Error('Site clone allowlist was not synchronized with the regex editor.');
+  }
   for (const tag of ['replay-contract', 'site-clone', 'screenshot-gallery']) {
     await page.type('#id_tags_input', tag);
     await page.keyboard.press('Enter');
@@ -1576,7 +1584,10 @@ async function storyView(page, adminBaseUrl, storyUrl, directory, baseUrl, repla
   const frame = await page.waitForFrame(frame => matchesReplayUrl(frame.url(), url, replayUrl), {timeout: 45000}).catch(cause => {
     throw new Error(`WACZ story export did not open the recorded frame for ${new URL(storyUrl).hostname}.`, {cause});
   });
-  await frame.waitForFunction(() => document.readyState === 'complete' && (document.body?.innerText.length || 0) > 80, {timeout: 45000});
+  await frame.waitForFunction(() => document.readyState === 'complete' && (document.body?.innerText.length || 0) > 80, {timeout: 45000}).catch(async cause => {
+    console.error('Story WACZ replay failure:', JSON.stringify(await replayFailureDetails(frame, storyUrl, replayUrl, [])));
+    throw cause;
+  });
   if (await frame.evaluate(() => document.body.innerText.includes('Archived Page Not Found'))) throw new Error('The archived story is missing from the WACZ export.');
   await page.waitForFunction(story => new URLSearchParams(location.hash.slice(1)).get('url') === story, {}, replayUrl);
   return {name: 'WACZ archived story', url: story, path: new URL(url).pathname, source: 'archivebox/domains/exports.py', mode: `wait-replay-url:${replayUrl}`};

@@ -15,6 +15,8 @@ def _personas_page(request, *, term="", cursor=None, limit=2):
 
 
 def _create_personas(owner, *names):
+    # Both seeded profiles would occupy the first page in name order.
+    Persona.objects.filter(name__in=["Anonymous", "Default"]).delete()
     return Persona.objects.bulk_create(
         [
             Persona(name=name, created_by=owner, config={"PERMISSIONS": "private", "OPENAI_API_KEY": "not-a-sidebar-field"})
@@ -83,6 +85,9 @@ def test_persona_sidebar_matches_existing_native_admin_permissions(rf, django_us
     staff.user_permissions.add(view_persona)
     request.user = django_user_model.objects.get(pk=staff.pk)
     assert persona_sidebar_allowed(request)
+
+    assert _personas_page(request) == ([], None)
+    Persona.objects.filter(pk=persona.pk).update(created_by=staff)
     entries, next_key = _personas_page(request)
     assert next_key is None
     assert entries == [

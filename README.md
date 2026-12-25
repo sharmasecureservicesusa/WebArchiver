@@ -16,6 +16,8 @@
 
 **ArchiveBox is a self-hosted app that lets you preserve content from websites in a variety of formats.**
 
+<img src="https://app.archivebox.io/screenshots/images/macos/snapshot-detail.png" alt="Snapshot detail page with saved outputs" width="42%" align="right" style="float: right"/>
+
 We aim to make your data immediately useful, and kept in formats that other programs can read directly. As output, we save standard HTML, PNG, PDF, TXT, JSON, WARC, SQLite, all guaranteed to be readable for decades to come. ArchiveBox also has a CLI, REST API, and webhooks so you can set up integrations with other services.
 
 Without active preservation effort, everything on the internet eventually disappears or degrades.
@@ -31,12 +33,12 @@ Without active preservation effort, everything on the internet eventually disapp
 <hr/>
 <br/>
 
+<img src="https://archivebox.io/screenshots/add-urls-tablet.png" alt="Add URLs to Your Archive" width="25%" align="right" style="float: right"/>
+
 📥 **You can feed ArchiveBox URLs one at a time, or schedule regular imports** from your bookmarks or history, social media feeds or RSS, link-saving services like Pocket/Pinboard, our [Browser Extension](https://github.com/ArchiveBox/archivebox-browser-extension), and more.  
 <sub>See <a href="#input-formats">Input Formats</a> for a full list of supported input formats...</sub>
 
 <br/>
-
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/90f1ce3c-75bb-401d-88ed-6297694b76ae" alt="snapshot detail page" align="right" width="190px" style="float: right"/>
 
 **It saves snapshots of the URLs you feed it in several redundant formats.**  
 It also detects any content featured *inside* pages & extracts it out into a folder:
@@ -76,10 +78,10 @@ The goal is to sleep soundly knowing the part of the internet you care about wil
 <br/>
 <sub>. . . . . . . . . . . . . . . . . . . . . . . . . . . .</sub>
 <br/><br/>
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/8d67382c-e0ce-4286-89f7-7915f09b930c" width="22%" alt="cli init screenshot" align="top">
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/dad2bc51-e7e5-484e-bb26-f956ed692d16" width="22%" alt="cli init screenshot" align="top">
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/e8e0b6f8-8fdf-4b7f-8124-c10d8699bdb2" width="22%" alt="server snapshot admin screenshot" align="top">
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/ace0954a-ddac-4520-9d18-1c77b1ec50b2" width="28.6%" alt="server snapshot details page screenshot" align="top"/>
+<img src="https://raw.githubusercontent.com/ArchiveBox/ArchiveBox/dev/docs/images/snapshot-view-ytdlp-desktop.png" width="22%" alt="yt-dlp — Sprite Fright with subtitles, playlist and metadata" align="top">
+<img src="https://raw.githubusercontent.com/ArchiveBox/ArchiveBox/dev/docs/images/snapshot-view-googledocs-desktop.png" width="22%" alt="Google Sheets — Saved spreadsheet" align="top">
+<img src="https://raw.githubusercontent.com/ArchiveBox/ArchiveBox/dev/docs/images/snapshot-view-git-desktop.png" width="22%" alt="Git — Saved repository" align="top">
+<img src="https://extension.archivebox.io/screenshots/popup-desktop.png" width="28.6%" alt="ArchiveBox Browser Extension — Save the current page" align="top"/>
 <br/><br/>
 </div>
 
@@ -90,7 +92,7 @@ The goal is to sleep soundly knowing the part of the internet you care about wil
 - [**Extracts a wide variety of content out-of-the-box**](https://github.com/ArchiveBox/ArchiveBox/issues/51): [media (yt-dlp), articles (readability), code (git), etc.](#output-formats), and can [save to any storage including Google Drive/NFS/SMB/S3/B2/etc.](https://github.com/ArchiveBox/ArchiveBox/wiki/Setting-Up-Storage)
 - [**Supports scheduled/realtime importing**](https://github.com/ArchiveBox/ArchiveBox/wiki/Scheduled-Archiving) from [many types of sources](#input-formats)
 - [**Uses standard, durable, long-term formats**](#output-formats) like HTML, JSON, PDF, PNG, MP4, TXT, and WARC
-- [**Web UI**](https://github.com/ArchiveBox/ArchiveBox/wiki/Usage#ui-usage), [Python API](https://docs.archivebox.io/dev/apidocs/archivebox/archivebox.html) (BETA), [REST API](https://github.com/ArchiveBox/ArchiveBox/issues/496) (ALPHA), or desktop apps for [Windows](https://windows.archivebox.io/), [macOS](https://app.archivebox.io/), and [Linux](https://electron.archivebox.io/)
+- [**Web UI**](https://github.com/ArchiveBox/ArchiveBox/wiki/Usage#ui-usage), [Python API](https://docs.archivebox.io/page/apidocs/archivebox/archivebox.html) (BETA), [REST API](https://github.com/ArchiveBox/ArchiveBox/issues/496) (ALPHA), or desktop apps for [Windows](https://windows.archivebox.io/), [macOS](https://app.archivebox.io/), and [Linux](https://electron.archivebox.io/)
 - [**Saves to archive.org**](https://github.com/ArchiveBox/ArchiveBox/wiki/Configuration#archivedotorg_enabled) by default for redundancy (or [disable](https://github.com/ArchiveBox/ArchiveBox/wiki/Configuration#archivedotorg_enabled) it for local-only mode)
 - Support for archiving [content requiring login/paywall/cookies](https://github.com/ArchiveBox/ArchiveBox/wiki/Configuration#chrome_user_data_dir) (see wiki security caveats!)
 - Support for running [JS during archiving](https://github.com/ArchiveBox/ArchiveBox/issues/51) to adblock, [infiniscroll](https://github.com/ArchiveBox/ArchiveBox/issues/80), [modal-hide](https://github.com/ArchiveBox/ArchiveBox/issues/175), [thread-expand](https://github.com/ArchiveBox/ArchiveBox/issues/345)
@@ -111,6 +113,8 @@ The goal is to sleep soundly knowing the part of the internet you care about wil
 <br/>
 
 #### ✳️&nbsp; Easy Setup
+
+<img src="https://raw.githubusercontent.com/ArchiveBox/ArchiveBox/dev/docs/images/first-time-setup-wizard.png" alt="First-time setup wizard" width="27%" align="right" style="float: right"/>
 
 <details>
 <summary><b><img src="https://app.archivebox.io/docs/icons/apple.svg" alt="Apple" height="28px" align="top"/> <code>ArchiveBox Server.app</code></b> (macOS)</summary>
@@ -340,7 +344,7 @@ See <a href="#cli-usage">below</a> for usage examples using the CLI, Web UI, or 
 <li><a href="https://electron.archivebox.io/#get-started">Download the latest installer for Windows, Linux, or Mac</a>.</li>
 <li>Install and open ArchiveBox Desktop, then create your local administrator account to start archiving.</li>
 </ol>
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/575ef92f-bb3e-4a7c-a4ba-986c1fd76ecf" width="320px">
+<img src="https://electron.archivebox.io/screenshots/linux/setup.png" alt="ArchiveBox Desktop setup" width="320px">
 <br/>
 <a href="https://electron.archivebox.io/">Desktop app guide</a> · <a href="https://electron.archivebox.io/screenshots/">Screenshots</a>
 <br/>
@@ -350,10 +354,11 @@ See <a href="#cli-usage">below</a> for usage examples using the CLI, Web UI, or 
 <summary><img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/0c46e949-00fe-49c8-a613-ee14501c014c" alt="Self-hosting Platforms" height="28px" align="top"/><b> TrueNAS / UNRAID / YunoHost / Cloudron / etc.</b> (self-hosting solutions)</summary>
 <br/>
 
+<ul><li><a href="https://apps.truenas.com/catalog/archivebox_community/"><b>TrueNAS</b> ⭐️</a></li></ul>
+
 > *Warning: These are contributed by external volunteers and may lag behind the official Docker and `uv` channels.*
 
 <ul>
-<li><a href="https://apps.truenas.com/catalog/archivebox_community/">TrueNAS</a></li>
 <li><a href="https://unraid.net/community/apps?q=archivebox#r">UnRaid</a></li>
 <li><a href="https://community-scripts.github.io/ProxmoxVE/scripts?id=archivebox">Proxmox</a></li>
 <li><a href="https://github.com/YunoHost-Apps/archivebox_ynh">Yunohost</a></li>
@@ -368,38 +373,6 @@ See <a href="#cli-usage">below</a> for usage examples using the CLI, Web UI, or 
 </ul>
 See <a href="#cli-usage">below</a> for usage examples using the CLI, Web UI, or filesystem/SQL/Python to manage your archive.
 <br/><br/>
-</details>
-
-<details>
-<summary><img src="https://user-images.githubusercontent.com/511499/117448723-1663b180-af0d-11eb-837f-d43959227810.png" alt="paid" height="27px" align="top"/> Third-party paid hosting options (cloud VPS)</summary>
-<br/>
-<ul>
-<li><a href="https://elest.io/open-source/archivebox"><img src="https://img.shields.io/badge/Managed_Hosting-Elest.io-%23193f7e.svg?style=flat" height="22px"/></a></li>
-<li><a href="https://www.stellarhosted.com/archivebox/"><img src="https://img.shields.io/badge/Semi_Managed_Hosting-StellarHosted.com-%23193f7e.svg?style=flat" height="22px"/></a> (USD $29-250/mo, <a href="https://www.stellarhosted.com/archivebox/#pricing">pricing</a>)</li>
-<li><a href="https://www.pikapods.com/pods?run=archivebox"><img src="https://img.shields.io/badge/Semi_Managed_Hosting-PikaPods.com-%2343a047.svg?style=flat" height="22px"/></a> (from USD $2.6/mo)</li>
-<li><a href="https://pethost.dev/templates/archivebox/"><img src="https://img.shields.io/badge/Semi_Managed_Hosting-Pethost.dev-%230e0e0e.svg?style=flat" height="22px"/></a> (from EUR €9.99/mo)</li>
-<li><a href="https://www.simafri.com/en/guides/self-host-archivebox/"><img src="https://img.shields.io/badge/Semi_Managed_Hosting-Simafri.com-%232d5eb4.svg?style=flat" height="22px"/></a> (from USD $19.99/mo)</li>
-<li><a href="https://m.do.co/c/cbc4c0c17840">
- <img src="https://img.shields.io/badge/Unmanaged_VPS-DigitalOcean.com-%232f7cf7.svg?style=flat" height="22px"/>
-</a> (USD $5-50+/mo, <a href="https://m.do.co/c/cbc4c0c17840">🎗&nbsp; referral link</a>, <a href="https://www.digitalocean.com/community/tutorials/how-to-install-and-use-docker-compose-on-ubuntu-20-04">instructions</a>)</li>
-<li><a href="https://www.vultr.com/?ref=7130289">
- <img src="https://img.shields.io/badge/Unmanaged_VPS-Vultr.com-%232337a8.svg?style=flat" height="22px"/>
-</a> (USD $2.5-50+/mo, <a href="https://www.vultr.com/?ref=7130289">🎗&nbsp; referral link</a>, <a href="https://www.vultr.com/docs/install-docker-compose-on-ubuntu-20-04">instructions</a>)</li>
-<li><a href="https://fly.io/">
- <img src="https://img.shields.io/badge/Unmanaged_App-Fly.io-%239a2de6.svg?style=flat" height="22px"/>
-</a> (USD $10-50+/mo, <a href="https://fly.io/docs/hands-on/start/">instructions</a>)</li>
-<li><a href="https://railway.app/template/2Vvhmy">
- <img src="https://img.shields.io/badge/Unmanaged_App-Railway-%23A11BE6.svg?style=flat" height="22px"/>
-</a> (USD $1-5+/mo)</li>
-<li><a href="https://aws.amazon.com/marketplace/pp/Linnovate-Open-Source-Innovation-Support-For-Archi/B08RVW6MJ2"><img src="https://img.shields.io/badge/Unmanaged_VPS-AWS-%23ee8135.svg?style=flat" height="22px"/></a> (USD $60-200+/mo)</li>
-<li><a href="https://azuremarketplace.microsoft.com/en-us/marketplace/apps/meanio.archivebox?ocid=gtmrewards_whatsnewblog_archivebox_vol118"><img src="https://img.shields.io/badge/Unmanaged_VPS-Azure-%237cb300.svg?style=flat" height="22px"/></a> (USD $60-200+/mo)</li>
-<li><a href="https://weeny.cloud/deploy/archivebox"><img src="https://img.shields.io/badge/Unmanaged_VPS-Weeny.Cloud-%23161616.svg?style=flat" alt="Unmanaged VPS: Weeny Cloud" height="22px"/></a> (USD $8/mo, <a href="https://weeny.cloud/pricing">pricing</a>)</li>
-<br/>
-<sub><i>Referral links marked 🎗 provide $5-10 of free credit for new users and help pay for our <a href="https://demo.archivebox.io">demo server</a> hosting costs.</i></sub>
-</ul>
-
-For more discussion on third-party hosting options see here: <a href="https://github.com/ArchiveBox/ArchiveBox/issues/531">Issue #531</a>.
-
 </details>
 
 <br/>
@@ -632,7 +605,7 @@ docker run -it -v $PWD:/data archivebox/archivebox:dev add --depth=1 'https://ex
   <i>Instructions: <a href="https://getpocket.com/export">Pocket</a>, <a href="https://pinboard.in/export/">Pinboard</a>, <a href="https://www.instapaper.com/user">Instapaper</a>, <a href="https://shaarli.readthedocs.io/en/master/Usage/#importexport">Shaarli</a>, <a href="https://www.groovypost.com/howto/howto/export-delicious-bookmarks-xml/">Delicious</a>, <a href="https://github.com/csu/export-saved-reddit">Reddit Saved</a>, <a href="https://doc.wallabag.org/en/user/import/wallabagv2.html">Wallabag</a>, <a href="http://help.unmark.it/import-export">Unmark.it</a>, <a href="https://www.addictivetips.com/web/onetab-save-close-all-chrome-tabs-to-restore-export-or-import/">OneTab</a>, <a href="https://github.com/ArchiveBox/ArchiveBox/issues/648">Firefox Sync</a>, <a href="https://github.com/ArchiveBox/ArchiveBox/wiki/Quickstart#2-get-your-list-of-urls-to-archive">and more...</a></i>
 
 
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/e1e5bd78-b0b6-45dc-914c-e1046fee4bc4" width="330px" align="right" style="float: right"/>
+<img src="https://raw.githubusercontent.com/ArchiveBox/ArchiveBox/dev/docs/images/add-bulk-import.png" alt="Add URLs — Bulk Import" width="330px" align="right" style="float: right"/>
 
 
 ```bash
@@ -658,7 +631,7 @@ See the [Usage: CLI](https://github.com/ArchiveBox/ArchiveBox/wiki/Usage#cli-usa
 
 ## Output Formats: What ArchiveBox saves for each URL
 
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/ace0954a-ddac-4520-9d18-1c77b1ec50b2" width="330px" align="right" style="float: right"/>
+<img src="https://plugins.archivebox.io/screenshots/recipes/snapshot-view-recipes-desktop.png" alt="Recipes — Easy pancakes" width="330px" align="right" style="float: right"/>
 
 
 For each web page added, ArchiveBox creates a Snapshot folder and preserves its content as ordinary files inside the folder (e.g. HTML, PDF, PNG, JSON, etc.).
@@ -692,7 +665,7 @@ It uses all available methods out-of-the-box, but you can disable extractors and
 
 ## Configuration
 
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/ea672e6b-4df5-49d8-b550-7f450951fd27" width="330px" align="right" style="float: right"/>
+<img src="https://archivebox.io/screenshots/persona-detail-desktop.png" alt="Persona settings and plugins" width="330px" align="right" style="float: right"/>
 
 ArchiveBox can be configured via environment variables, by using the `archivebox config` CLI, or by editing `./ArchiveBox.conf`.
 <br/>
@@ -762,7 +735,7 @@ ArchiveBox bundles industry-standard tools like [Google Chrome](https://github.c
 
 These optional subdependencies used for archiving sites include:
 
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/62a02155-05d7-4f3e-8de5-75a50a145c4f" alt="archivebox --version CLI output screenshot showing dependencies installed" width="330px" align="right" style="max-width: 100%;">
+<img src="https://archivebox.io/screenshots/dependencies-desktop.png" alt="ArchiveBox dependencies" width="330px" align="right" style="max-width: 100%;">
 
 <ul>
 <li><code>chromium</code> / <code>chrome</code> (for screenshots, PDF, DOM HTML, and headless JS scripts)</li>
@@ -815,7 +788,7 @@ archivebox init</code></pre>
 
 The on-disk layout is optimized to be easy to browse by hand and durable long-term. The main index is a standard <code>index.sqlite3</code> database in the root of the data folder (it can also be <a href="https://github.com/ArchiveBox/ArchiveBox/wiki/Publishing-Your-Archive#2-export-and-host-it-as-static-html">exported as static JSON/HTML</a>). Snapshot data is organized by user, date, domain, and UUID under <code>data/archive/users/</code>.
 
-<img src="https://user-images.githubusercontent.com/511499/117453293-c7b91600-af12-11eb-8a3f-aa48b0f9da3c.png" width="400px" align="right" style="float: right"/>
+<img src="https://raw.githubusercontent.com/ArchiveBox/ArchiveBox/dev/docs/images/snapshot-files-desktop.png" alt="Snapshot files" width="400px" align="right" style="float: right"/>
 
 
 <pre lang="bash"><code style="white-space: pre-line">data/
@@ -954,8 +927,8 @@ archivebox config --set SERVER_SECURITY_MODE=safe-onedomain-nojsreplay
 </code></pre>
 
 <blockquote>
-<p><em>NOTE: Only the <code>wget</code> &amp; <code>dom</code> extractor methods execute archived JS when viewing snapshots, all other archive methods produce static output that does not execute JS on viewing.</em><br/>
-<em>If you do not need JavaScript-capable replay at all, you can also disable those extractors with:<br/> <code>archivebox config --set WGET_ENABLED=False DOM_ENABLED=False</code>.</em></p>
+<p>Treat HTML from every extractor as untrusted. In <code>safe-onedomain-nojsreplay</code>, saved HTML previews block scripts and inline event handlers. Interactive WACZ replay can run captured JavaScript in a separate sandboxed frame with an opaque origin.</p>
+<p>For confidential collections, set <code>PERMISSIONS=private</code> for new snapshots and verify the permissions of existing snapshots. Hiding the public index alone still leaves public and unlisted snapshots accessible by direct link.</p>
 </blockquote>
 
 <h4>Learn More</h4>
@@ -1007,7 +980,7 @@ Each re-archive creates a distinct Snapshot row for the same URL:
 archivebox add --no-only-new 'https://example.com'
 </code></pre>
 
-The <img src="https://user-images.githubusercontent.com/511499/115942091-73c02300-a476-11eb-958e-5c1fc04da488.png" alt="Re-Snapshot Button" height="24px"/> button in the Admin UI performs the same explicit re-archive.
+The <img src="https://raw.githubusercontent.com/ArchiveBox/ArchiveBox/dev/docs/images/re-archive.png" alt="Re-Archive" height="24px"/> button in the Admin UI performs the same explicit re-archive.
 
 <code>Archive Now</code> creates a new capture and preserves the selected historical
 snapshot. <code>Redo</code> reruns extraction on the selected snapshot in place.
@@ -1023,6 +996,8 @@ snapshot. <code>Redo</code> reruns extraction on the selected snapshot in place.
 <br/>
 
 ### Storage Requirements
+
+<img src="https://raw.githubusercontent.com/ArchiveBox/ArchiveBox/dev/docs/screenshots/storage/storage-provider.png" alt="Storage setup" width="28%" align="right" style="float: right"/>
 
 Because ArchiveBox is designed to ingest a large volume of URLs with multiple copies of each URL stored by different 3rd-party tools, it can be quite disk-space intensive. There are also some special requirements when using filesystems like NFS/SMB/FUSE.
 
@@ -1071,31 +1046,31 @@ Because ArchiveBox is designed to ingest a large volume of URLs with multiple co
 <tbody>
 <tr>
 <td>
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/e9fdcb16-344e-48c8-8be0-efa48ec155d5" alt="brew install archivebox" width="210px"><br/>
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/e235c9d8-fda9-499d-a6a5-59b0e6a0efce" alt="archivebox version" width="210px">
+<img src="https://app.archivebox.io/screenshots/images/macos/snapshots.png" alt="ArchiveBox for macOS — Snapshots" width="210px"><br/>
+<img src="https://app.archivebox.io/screenshots/images/macos/add.png" alt="ArchiveBox for macOS — Add" width="210px">
 </td>
 <td>
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/0e3da0c7-d2c2-4a71-b096-6caedafd6ef7" alt="archivebox init" width="210px"><br/>
+<img src="https://app.archivebox.io/screenshots/images/iphone/snapshot-detail.png" alt="ArchiveBox for iPhone — Snapshot detail" width="210px"><br/>
 </td>
 <td>
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/31c47440-ec14-4a02-99a3-aae8a9078d46" alt="archivebox add" width="210px">
+<img src="https://android.archivebox.io/screenshots/share.png" alt="ArchiveBox for Android — Share" width="210px">
 </td>
 <td>
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/ebcdc21d-e2af-4bf8-ad4b-bc4f3151bbef" alt="archivebox data dir" width="210px">
+<img src="https://extension.archivebox.io/screenshots/saved-urls-mobile.png" alt="ArchiveBox Browser Extension — Saved URLs" width="210px">
 </td>
 </tr>
 <tr>
 <td>
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/ea672e6b-4df5-49d8-b550-7f450951fd27" alt="archivebox server" width="210px">
+<img src="https://windows.archivebox.io/screenshots/Add.png" alt="ArchiveBox for Windows — Add URLs" width="210px">
 </td>
 <td>
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/e1e5bd78-b0b6-45dc-914c-e1046fee4bc4" alt="archivebox server add" width="210px">
+<img src="https://raw.githubusercontent.com/ArchiveBox/ArchiveBox/dev/docs/images/snapshot-view-forumdl-desktop.png" alt="ForumDL — Saved discussion" width="210px">
 </td>
 <td>
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/e8e0b6f8-8fdf-4b7f-8124-c10d8699bdb2" alt="archivebox server list" width="210px">
+<img src="https://archivebox.io/screenshots/snapshots-grid-desktop.png" alt="archivebox server list" width="210px">
 </td>
 <td>
-<img src="https://github.com/ArchiveBox/ArchiveBox/assets/511499/ace0954a-ddac-4520-9d18-1c77b1ec50b2" alt="archivebox server detail" width="210px">
+<img src="https://archivebox.io/screenshots/snapshot-admin-detail-desktop.png" alt="archivebox server detail" width="210px">
 </td>
 </tr>
 </tbody>
@@ -1152,6 +1127,13 @@ As long as you A. don't try to profit off pirating copyrighted content and B. ha
 
 
 > **Check out our [community wiki](https://github.com/ArchiveBox/ArchiveBox/wiki/Web-Archiving-Community) for a list of alternative web archiving tools and orgs.**
+>
+> - [Raindrop.io vs ArchiveBox](https://github.com/ArchiveBox/ArchiveBox/wiki/Raindrop-vs-ArchiveBox)
+> - [Readwise vs ArchiveBox](https://github.com/ArchiveBox/ArchiveBox/wiki/Readwise-vs-ArchiveBox)
+> - [mymind vs ArchiveBox](https://github.com/ArchiveBox/ArchiveBox/wiki/Mymind-vs-ArchiveBox)
+> - [Karakeep vs ArchiveBox](https://github.com/ArchiveBox/ArchiveBox/wiki/Karakeep-vs-ArchiveBox)
+> - [Browsertrix vs ArchiveBox](https://github.com/ArchiveBox/ArchiveBox/wiki/Browsertrix-vs-ArchiveBox)
+> - [Linkwarden vs ArchiveBox](https://github.com/ArchiveBox/ArchiveBox/wiki/Linkwarden-vs-ArchiveBox)
 
 ArchiveBox gained momentum in the internet archiving industry because it uniquely combines 3 things:
 
@@ -1258,7 +1240,7 @@ New SSO accounts are administrators. The legacy `DEFAULT_USER_PERMISSIONS` setti
 ## Developers
 
 - [Developer Documentation](https://github.com/ArchiveBox/ArchiveBox#archivebox-development)
-- [Python API](https://docs.archivebox.io/)
+- [Python API](https://docs.archivebox.io/page/apidocs/)
 - [REST API](https://demo.archivebox.io/api) (alpha)
 
 ## More Info
@@ -1284,7 +1266,7 @@ All contributions to ArchiveBox are welcomed! Check our [issues](https://github.
 
 For low hanging fruit / easy first tickets, see: <a href="https://github.com/ArchiveBox/ArchiveBox/issues?q=is%3Aissue+is%3Aopen+sort%3Aupdated-desc+label%3A%22help+wanted%22">ArchiveBox/Issues `#good first ticket` `#help wanted`</a>.
 
-**Python API Documentation:** https://docs.archivebox.io/dev/apidocs/
+**Python API Documentation:** https://docs.archivebox.io/page/apidocs/
 
 **Internal Architecture Diagrams:** https://github.com/ArchiveBox/ArchiveBox/wiki/ArchiveBox-Architecture-Diagrams
 
@@ -1521,7 +1503,7 @@ Copy a similar plugin as a template to modify, then open a new PR to add it in t
 
 <img src="https://raw.githubusercontent.com/Monadical-SAS/redux-time/HEAD/examples/static/jeremy.jpg" width="100px" align="right"/>
 
-- [ArchiveBox.io Website](https://archivebox.io) / [ArchiveBox Github (Source Code)](https://github.com/ArchiveBox/ArchiveBox) / [ArchiveBox Demo Server](https://demo.archivebox.io)
+- [ArchiveBox.io Website](https://archivebox.io/) / [ArchiveBox Github (Source Code)](https://github.com/ArchiveBox/ArchiveBox) / [ArchiveBox Demo Server](https://demo.archivebox.io)
 - [Documentation (Github Wiki)](https://github.com/ArchiveBox/ArchiveBox/wiki) / [API Reference Docs (ReadTheDocs)](https://docs.archivebox.io) / [Roadmap](https://github.com/ArchiveBox/ArchiveBox/wiki/Roadmap) / [Changelog](https://github.com/ArchiveBox/ArchiveBox/releases)
 - [Bug Tracker (Github Issues)](https://github.com/ArchiveBox/ArchiveBox/issues) / [Discussions (Github Discussions)](https://github.com/ArchiveBox/ArchiveBox/discussions) / [Community Chat Forum (Zulip)](https://zulip.archivebox.io)
 - Find us on social media: [Twitter `@ArchiveBoxApp`](https://twitter.com/ArchiveBoxApp), [LinkedIn](https://www.linkedin.com/company/archivebox/), [YouTube](https://www.youtube.com/@ArchiveBoxApp), [SaaSHub](https://www.saashub.com/archivebox), [Alternative.to](https://alternativeto.net/software/archivebox/about/), [Reddit](https://www.reddit.com/r/ArchiveBox/)

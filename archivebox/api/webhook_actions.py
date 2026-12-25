@@ -22,26 +22,9 @@ from archivebox.plugins.selection import format_plugin_selection, parse_plugin_s
 
 logger = logging.getLogger(__name__)
 
-# These names are existing ArchiveBox configuration/model fields. No expression
-# evaluator lives here: Folder's queryset decides membership before dispatch.
-ACTION_FIELDS = {
-    "search": {"query", "periodic"},
-    "seal_snapshot": set(),
-    "new_crawl": {"tags", "max_depth", "only_new"},
-    "disable_plugins": {"disable_plugins"},
-    "enable_plugins": {"enable_plugins"},
-    "config_overrides": {"config_overrides"},
-    "max_depth": {"max_depth"},
-    "add_tags": {"add_tags"},
-    "remove_tags": {"remove_tags"},
-    "folder": {"folder_id"},
-    "permissions": {"permissions"},
-    "http_request": {"method", "endpoint", "headers", "body"},
-    "python": {"code"},
-    "shell": {"command"},
-}
 CAPTURE_ACTIONS = {"disable_plugins", "enable_plugins", "config_overrides", "max_depth"}
 SNAPSHOT_ACTIONS = {"seal_snapshot", "new_crawl", "add_tags", "remove_tags", "folder", "permissions"}
+ACTION_TYPES = CAPTURE_ACTIONS | SNAPSHOT_ACTIONS | {"search", "http_request", "python", "shell"}
 
 
 def configurable_fields():
@@ -60,11 +43,11 @@ def validate_actions(hook):
         raise ValidationError({"actions": "Use an ordered list of at most 100 actions."})
     for index, action in enumerate(hook.actions, 1):
         try:
-            if not isinstance(action, dict) or action.get("type") not in ACTION_FIELDS:
+            # Peers can run different versions. Each handler reads only its
+            # own fields, leaving other versions' options intact on save.
+            if not isinstance(action, dict) or action.get("type") not in ACTION_TYPES:
                 raise ValueError("Choose a supported action.")
             kind = action["type"]
-            if action.keys() - (ACTION_FIELDS[kind] | {"type"}):
-                raise ValueError("Unexpected action fields.")
             snapshot = hook.ref == "archivebox.core.models.Snapshot"
             crawl = hook.ref == "archivebox.crawls.models.Crawl"
             if kind in CAPTURE_ACTIONS and not (snapshot or crawl):
@@ -74,14 +57,14 @@ def validate_actions(hook):
             if kind in CAPTURE_ACTIONS | SNAPSHOT_ACTIONS and hook.signal == "DELETE":
                 raise ValueError("A deleted object cannot be modified.")
             if kind == "search":
+                # Validate the same expression as the search UI. New filters belong
+                # in archivebox.search, including their autocomplete definitions.
                 from archivebox.core.smart_folders import RuleQuery
 
                 if index != 1 or len(hook.actions) == 1:
                     raise ValueError("Place the search before the actions.")
-                if not snapshot or hook.signal not in {"UPDATE", "CAPTURE_COMPLETED"}:
-                    raise ValueError("Choose Updated or Capture completed for snapshots.")
-                if not isinstance(action.get("periodic", False), bool):
-                    raise ValueError("Check periodically must be a boolean.")
+                if not snapshot or hook.signal not in {"UPDATE", "CAPTURE_COMPLETED", "PERIODIC"}:
+                    raise ValueError("Choose Updated, Capture completed or Periodic for snapshots.")
                 RuleQuery(validate=True).compile({"query": action.get("query")})
             elif kind in {"enable_plugins", "disable_plugins"}:
                 names = action.get(kind)
@@ -92,9 +75,18 @@ def validate_actions(hook):
                 overrides = action.get(kind)
                 if not isinstance(overrides, dict) or not overrides:
                     raise ValueError("Choose at least one configuration setting.")
-                invalid = overrides.keys() - configurable_fields().keys()
+                fields = configurable_fields()
+                invalid = overrides.keys() - fields.keys()
                 if invalid:
                     raise ValueError(f"Unknown or non-capture settings: {', '.join(sorted(invalid))}.")
+                if not isinstance(action.get("append", False), bool):
+                    raise ValueError("Append must be a boolean.")
+                if action.get("append"):
+                    for key, value in overrides.items():
+                        if not fields[key]["schema"].get("x-append"):
+                            raise ValueError(f"{key} does not support appending lines.")
+                        if not isinstance(value, str) or not value.strip():
+                            raise ValueError(f"Enter a value to append to {key}.")
                 resolved = get_config(overrides=overrides, include_machine=False).model_dump(mode="json")
                 action[kind] = {key: resolved[key] for key in overrides}
                 if "PLUGINS" in overrides:
@@ -186,7 +178,14 @@ def _apply_capture_action(action, instance):
         instance.save(update_fields=["max_depth", "modified_at"])
         return {"max_depth": instance.max_depth}
     if kind == "config_overrides":
-        config.update(action[kind])
+        for key, value in action[kind].items():
+            if action.get("append"):
+                # A snapshot can inherit its list from the crawl. Keep that
+                # order and avoid duplicates when a queued rule runs again.
+                existing = config.get(key, crawl.config.get(key, ArchiveBoxConfig.model_fields[key].default))
+                lines = crawl.split_filter_patterns(existing) + crawl.split_filter_patterns(value)
+                value = "\n".join(dict.fromkeys(lines))
+            config[key] = value
     else:
         effective = get_config(crawl=crawl, snapshot=instance if is_snapshot else None, overrides=config)
         selected = parse_plugin_selection(effective.PLUGINS)
@@ -250,13 +249,29 @@ def _apply_model_action(action, instance, hook, payload):
     raise ValueError(f"Unknown action: {kind}")
 
 
+def rendered_request(action, payload):
+    """Resolve the same event fields for Preview and delivery, before adding authentication."""
+    method = action.get("method", "POST")
+    body = _render(action.get("body"), payload)
+    if body is None and method not in {"GET", "HEAD", "OPTIONS"}:
+        body = payload
+    return dict(
+        type="http_request",
+        method=method,
+        endpoint=str(_render(action["endpoint"], payload)),
+        headers=_render(action.get("headers", {}), payload),
+        body=body,
+    )
+
+
 def _request(action, hook, payload):
     from archivebox.core.routes_util import get_api_base_url
     from archivebox.crawls.locks import lifecycle_locks_held
 
-    endpoint = str(_render(action["endpoint"], payload))
+    request = rendered_request(action, payload)
+    endpoint = request["endpoint"]
     self_request = action["endpoint"].startswith("/api/")
-    method = action.get("method", "POST")
+    method = request["method"]
     if self_request and method not in {"GET", "HEAD", "OPTIONS"} and lifecycle_locks_held():
         # Blocking preparation cannot wait for an HTTP request which itself
         # needs this crawl's lock. Fail explicitly instead of hanging until the
@@ -270,7 +285,7 @@ def _request(action, hook, payload):
         if not base:
             raise ValueError("Configure BASE_URL before calling the ArchiveBox API.")
         endpoint = base.rstrip("/") + endpoint
-    headers = {**hook.default_headers(), **_render(action.get("headers", {}), payload)}
+    headers = {**hook.default_headers(), **request["headers"]}
     if self_request:
         from django.core import signing
 
@@ -280,10 +295,7 @@ def _request(action, hook, payload):
         headers = {key: value for key, value in headers.items() if key.lower() != "x-archivebox-webhook"}
         headers["X-ArchiveBox-Webhook"] = signing.dumps({"webhook_id": str(hook.pk)}, salt="archivebox.webhook-action")
     # Use the existing encrypted token; never silently create a root API key.
-    body = action.get("body")
-    if body is None and method not in {"GET", "HEAD", "OPTIONS"}:
-        body = payload
-    body = _render(body, payload)
+    body = request["body"]
     with httpx.Client(timeout=webhook_settings.TIMEOUT, follow_redirects=False) as client:
         response = client.request(method, endpoint, headers=headers, **({"json": body} if body is not None else {}))
     if response.is_error:
@@ -309,7 +321,9 @@ def execute_actions(hook, instance, signal, payload) -> bool:
         process = Process(
             machine=Machine.current(),
             parent=Process.current_readonly(),
-            process_type=Process.TypeChoices.HOOK,
+            # Native rule actions run in this worker. Only script actions
+            # launch a hook process with its own environment and timeout.
+            process_type=Process.TypeChoices.HOOK if kind in {"python", "shell"} else Process.TypeChoices.WORKER,
             worker_type="rule",
             timeout=int(webhook_settings.TIMEOUT),
             started_at=timezone.now(),
@@ -381,3 +395,47 @@ def execute_actions(hook, instance, signal, payload) -> bool:
     setattr(hook, field, now)
     hook.last_response = response
     return success
+
+
+def bulk_tag_action(rule):
+    # Mixed sequences, script arguments and stop conditions need per-event delivery.
+    actions = rule.actions[1:] if rule.query else rule.actions
+    if len(actions) == 1 and actions[0]["type"] in {"add_tags", "remove_tags"}:
+        return actions[0]
+    return None
+
+
+def apply_tags(rule, action, ids):
+    """Write one batch using the same tag normalization and recursion guard as a single action."""
+    from archivebox.core.models import SnapshotTag, Tag
+    from archivebox.api.webhook_events import executing_webhook
+    from django.db.models import F
+
+    token = executing_webhook.set(True)
+    try:
+        kind = action["type"]
+        names = [name.strip() for name in action[kind].split(",") if name.strip()]
+        if kind == "add_tags":
+            for name in names:
+                tag, _ = Tag.get_or_create_by_name(name, defaults={"created_by_id": rule.created_by_id})
+                SnapshotTag.objects.bulk_create(
+                    [SnapshotTag(snapshot_id=pk, tag_id=tag.pk) for pk in ids],
+                    ignore_conflicts=True,
+                    batch_size=1000,
+                )
+        else:
+            links = SnapshotTag.objects.filter(snapshot_id__in=ids)
+            wanted = {name.casefold() for name in names}
+            tag_ids = [
+                pk for pk, name in Tag.objects.filter(pk__in=links.values("tag_id")).values_list("pk", "name") if name.casefold() in wanted
+            ]
+            SnapshotTag.remove_links(links.filter(tag_id__in=tag_ids), tag_ids)
+        now = timezone.now()
+        type(rule).objects.filter(pk=rule.pk).update(
+            num_uses_succeeded=F("num_uses_succeeded") + len(ids),
+            modified_at=now,
+            last_success=now,
+            last_response=f"{kind} · {len(ids)} snapshots",
+        )
+    finally:
+        executing_webhook.reset(token)

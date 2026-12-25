@@ -83,7 +83,7 @@ def test_result_failure_projection_emits_completion_once():
     )
     hook.full_clean()
     hook.save()
-    finalize_completed_snapshot(str(snapshot.pk), owned_retry_at=snapshot.retry_at, was_sealed=False, error="Capture worker exited")
+    finalize_completed_snapshot(str(snapshot.pk), owned_retry_at=snapshot.retry_at, error="Capture worker exited")
     result.refresh_from_db()
     assert result.status == "failed" and result.end_ts
     payload = json.loads(records(hook).get().stdout)
@@ -115,7 +115,29 @@ def test_explicit_m2m_signal_and_stop_processing():
     tag = Tag.objects.create(name="top stories")
     snapshot.tags.add(tag)
     assert records(hook).get().stdout.strip() == "first"
-    assert not records(later).exists()
+    assert records(later).get().stdout.strip() == "later"
+
+    # A failed step can stop this sequence, later rules, or both. Each
+    # membership change starts fresh, even if the previous delivery failed.
+    hook.actions = [{"type": "shell", "command": "exit 4"}, {"type": "add_tags", "add_tags": "review"}]
+    hook.save()
+    snapshot.tags.add(Tag.objects.create(name="front page"))
+    assert records(hook).last().exit_code == 4
+    assert not snapshot.tags.filter(name="review").exists()
+    assert records(later).count() == 1
+
+    hook.stop_on_failure = False
+    hook.save()
+    snapshot.tags.add(Tag.objects.create(name="engineering"))
+    assert snapshot.tags.filter(name="review").exists()
+    assert records(later).count() == 1
+
+    hook.stop_processing = False
+    hook.stop_on_failure = True
+    hook.save()
+    snapshot.tags.add(Tag.objects.create(name="articles"))
+    assert records(hook).last().exit_code == 4
+    assert records(later).count() == 2
 
 
 def test_blocking_preparation_changes_native_config_and_failure_stops_capture():
@@ -185,6 +207,10 @@ def test_late_native_model_registration_exposes_and_delivers_events(admin_client
             hooks[event] = Rule.objects.get(name=f"Group {event}")
             hooks[event].full_clean()
 
+        # Only the live sender knows why this group was reviewed.
+        reviewed_rule = {"id": str(hooks["REVIEWED"].pk)}
+        assert post(admin_client, "preview/", reviewed_rule).json() == {"available": False, "objects": []}
+        assert post(admin_client, "run/", reviewed_rule).status_code == 400
         group = Group.objects.create(name="Reviewed captures")
         process = records(hooks["CREATE"]).get()
         assert process.exit_code == 0
@@ -395,3 +421,34 @@ def test_concurrent_webhooks_keep_each_groups_permissions():
             assert payload["pk"] == group.pk
             assert payload["fields"]["name"] == group.name
             assert payload["fields"]["permissions"] == [permission.pk]
+
+
+@pytest.mark.parametrize("stop_processing", [False, True])
+def test_independent_completion_rule_runs_before_crawl_release(stop_processing):
+    from archivebox.core.models import ArchiveResult
+    from archivebox.crawls.locks import crawl_lifecycle_lock
+
+    crawl = Crawl.objects.create(urls="https://www.wsj.com/")
+    snapshot = Snapshot.objects.create(crawl=crawl, url=crawl.urls)
+    ArchiveResult.objects.create(
+        snapshot=snapshot,
+        plugin="chrome",
+        hook_name="on_Snapshot__30_chrome_navigate",
+        status="failed",
+        output_str="HTTP 401: document request failed",
+    )
+    script = subscription("external", "CAPTURE_COMPLETED", [{"type": "shell", "command": "exit 4"}], stop_processing=stop_processing)
+    tag = subscription(
+        "tag 401",
+        "CAPTURE_COMPLETED",
+        [
+            {"type": "search", "query": 'archiveresult__chrome__on_snapshot__30_chrome_navigate__failed__output_str__iregex:"^HTTP 401"'},
+            {"type": "add_tags", "add_tags": "restricted"},
+        ],
+    )
+    with crawl_lifecycle_lock(str(crawl.pk)) as claimed:
+        assert claimed and snapshot.seal()
+        assert not records(script).exists()
+        assert snapshot.tags.filter(name="restricted").exists() == (not stop_processing)
+    assert records(script).get().exit_code == 4
+    assert records(tag).count() == int(not stop_processing)

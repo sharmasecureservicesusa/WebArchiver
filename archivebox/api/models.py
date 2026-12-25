@@ -2,6 +2,7 @@ __package__ = "archivebox.api"
 
 import secrets
 from typing import TYPE_CHECKING
+from uuid import NAMESPACE_URL, uuid5
 from archivebox.uuid_compat import CompactUUIDField, uuid7
 
 from django.conf import settings
@@ -30,6 +31,14 @@ class APIToken(models.Model):
     modified_at = models.DateTimeField(auto_now=True)
     token = models.CharField(max_length=32, default=generate_secret_token, unique=True)
     expires = models.DateTimeField(null=True, blank=True)
+    # Keep an empty allowlist distinct from a legacy administrator key.
+    restricted = models.BooleanField(default=False)
+    permissions = models.ManyToManyField(
+        "auth.Permission",
+        blank=True,
+        related_name="+",
+        limit_choices_to={"content_type__app_label": "core", "content_type__model": "snapshot"},
+    )
 
     class Meta(TypedModelMeta):
         app_label = "api"
@@ -45,6 +54,25 @@ class APIToken(models.Model):
 
     def is_valid(self, for_date=None):
         return not self.expires or self.expires >= (for_date or timezone.now())
+
+
+# The original names in api.0008–0010 determine the UUIDs. Neither the
+# current name nor the creator can distinguish renamed defaults from copies.
+DEFAULT_RULE_IDS = frozenset(
+    uuid5(NAMESPACE_URL, f"https://archivebox.io/admin/rules/{name}")
+    for name in (
+        "🛑 Stalled-snapshot-cleanup",
+        "↻ Auto-retry-failed-snapshots",
+        "🏷️ Set-depth-via-tags",
+        "🏷️ Tag-blocked-snapshots",
+        "🚫 Exclude-Amazon-ads",
+        "🚫 Exclude-Amazon-recommendations",
+        "🚫 Exclude-GitHub-Actions-job-logs",
+        "🚫 Exclude-GitHub-comparisons",
+        "🚫 Exclude-citation-redirects",
+        "🚫 Exclude-Google-Scholar-lookups",
+    )
+)
 
 
 class Rule(WebhookBase, ModelWithHealthStats):
@@ -76,6 +104,17 @@ class Rule(WebhookBase, ModelWithHealthStats):
         verbose_name_plural = "Rules"
         ordering = ("position", "created_at", "pk")
         constraints = []
+
+    @property
+    def plugin(self) -> str | None:
+        """The installed plugin that supplied this rule, even after a rename."""
+        from archivebox.plugins.discovery import get_rule_plugins
+
+        return get_rule_plugins().get(self.pk)
+
+    @property
+    def is_default(self) -> bool:
+        return self.pk in DEFAULT_RULE_IDS or self.plugin is not None
 
     @property
     def query(self):
@@ -114,6 +153,8 @@ class Rule(WebhookBase, ModelWithHealthStats):
             validate_actions(self)
         elif not self.endpoint:
             raise ValidationError({"actions": "Choose at least one action."})
+        if self.signal == "PERIODIC" and not self.query:
+            raise ValidationError({"actions": "Enter a snapshot search."})
 
     def __str__(self) -> str:
         return self.name

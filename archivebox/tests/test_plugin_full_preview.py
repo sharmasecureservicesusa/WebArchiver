@@ -1,7 +1,9 @@
 """Plugin previews use the same registered template tags as detail cards."""
 
+import json
 import shutil
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
@@ -14,6 +16,7 @@ from archivebox.tests.conftest import localhost_session
 @pytest.mark.parametrize("mode", ["safe-subdomains-fullreplay", "safe-onedomain-nojsreplay"])
 def test_wacz_preview_uses_served_mount_and_portable_replay_base(snapshot, client, browser_runtime, tmp_path, mode):
     from urllib.parse import urlsplit
+    from lxml import html
     from django.core.management import call_command
     from archivebox.core.routes_util import build_snapshot_url
     from archivebox.machine.models import Machine
@@ -29,9 +32,13 @@ def test_wacz_preview_uses_served_mount_and_portable_replay_base(snapshot, clien
     machine.config = {**machine.config, "BASE_URL": "http://archivebox.localhost:8000", "SERVER_SECURITY_MODE": mode}
     machine.save(update_fields=["config"])
     snapshot.permissions = "public"
-    snapshot.url = "http://localhost:20000/"
+    # Public previews need a public URL. Use the original page recorded
+    # in the saved WACZ instead of publishing a loopback capture.
+    fixture = Path(__file__).parent / "fixtures/responsive-images/google-drive.wacz"
+
+    with ZipFile(fixture) as archive:
+        snapshot.url = json.loads(archive.read("pages/pages.jsonl").splitlines()[1])["url"]
     snapshot.save(update_fields=["permissions", "url"])
-    fixture = Path(__file__).parent / "fixtures/memento/iframetest.wacz"
     output = snapshot.output_dir / "legacy-capture.wacz"
     output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(fixture, output)
@@ -42,6 +49,15 @@ def test_wacz_preview_uses_served_mount_and_portable_replay_base(snapshot, clien
         output_str=output.name,
         output_files={output.name: {"size": output.stat().st_size, "root_relative": True}},
     )
+    # The isolated full viewer can contain Chrome's native PDF viewer.
+    # It must be identified before the snapshot stack opens its iframe.
+    details = client.get(
+        snapshot.get_absolute_url(),
+        HTTP_HOST="web.archivebox.localhost" if mode == "safe-subdomains-fullreplay" else "archivebox.localhost",
+    )
+    assert details.status_code == 200
+    (card,) = html.fromstring(details.content).xpath('//div[@data-plugin-name="archivewebpage"]')
+    assert card.get("data-full-preview") == "1"
     route = urlsplit(build_snapshot_url(str(snapshot.id), output.name))
     response = client.get(route.path + "?preview=1", HTTP_HOST=route.netloc)
     assert response.status_code == 200
@@ -63,7 +79,6 @@ def test_wacz_preview_uses_served_mount_and_portable_replay_base(snapshot, clien
 
 @pytest.mark.django_db(transaction=True)
 def test_html_export_matches_loose_recordings_during_copy(snapshot, browser_runtime, tmp_path):
-    from zipfile import ZipFile
     from lxml import html
     from abx_plugins import get_plugins_dir
     from django.core.management import call_command

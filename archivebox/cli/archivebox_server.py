@@ -296,9 +296,10 @@ def server(
 
     from archivebox.personas.models import Persona
 
-    # Older collections deferred this until /add/. Reconcile before serving any
-    # requests, and report ambiguous profile names before Chrome can use them.
-    Persona.get_or_create_default().ensure_dirs()
+    # Validate local profile paths before Chrome uses them. Startup must not
+    # recreate a fixture the owner removed after the migration.
+    if persona := Persona.find_named("Default"):
+        persona.ensure_dirs()
 
     if not User.objects.filter(is_superuser=True).exclude(username="system").exists():
         from archivebox.core.routes_util import build_admin_url
@@ -389,7 +390,7 @@ def server(
         foreground_runner_owner,
         runtime_stack_owner,
         standby_until_runtime_stack_needed,
-        wait_for_foreground_extraction,
+        wait_for_foreground_update,
     )
     from archivebox.core.shutdown_util import (
         configured_stopwaitsecs,
@@ -454,7 +455,7 @@ def server(
                         "[yellow][*] Taking over "
                         f"{format_runtime_components(takeover_components)} from older existing archivebox process (pid={older_owner.pid}).[/yellow]",
                     )
-                wait_for_foreground_extraction(data_dir=CONSTANTS.DATA_DIR, timeout=configured_stopwaitsecs(()))
+                wait_for_foreground_update(data_dir=CONSTANTS.DATA_DIR, timeout=configured_stopwaitsecs(()))
                 if not still_owns_runtime_stack():
                     continue
                 with plugin_operation("stop_existing_supervisord_process", operation_config, attributes=operation_attributes):

@@ -73,7 +73,10 @@ def test_redirected_image_replays_in_article_card_and_full_view(snapshot, live_s
         page.screenshot(path=str(tmp_path / "redirected-image-cards.png"))
         image.scroll_into_view_if_needed()
         page.screenshot(path=str(tmp_path / "redirected-image-full.png"))
-        content_frame = next(frame for frame in page.frames if frame.locator('img[alt="Baidu Inc."]').count())
+        # An unloaded preview frame can block locator.count() indefinitely.
+        # Use the full article we just verified, even if its card loads first.
+        content_frame = image.element_handle().owner_frame()
+        assert content_frame is not None
         (tmp_path / "redirected-image-timing.json").write_text(
             json.dumps(
                 content_frame.evaluate("""() => {
@@ -92,3 +95,45 @@ def test_redirected_image_replays_in_article_card_and_full_view(snapshot, live_s
             assert served.status_code == 200
             assert 'src="/baidu/Unlimited-OCR/raw/main/assets/baidu.png"' in served.text
         browser.close()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_redirected_image_replays_with_empty_local_cache(snapshot, client, settings, tmp_path):
+    from archivebox.config.constants import CONSTANTS
+    from django.core.files.storage import storages
+    from archivebox.core.routes_util import get_snapshot_host
+    from archivebox.storage.workers import reconcile
+
+    settings.STORAGES = {
+        **settings.STORAGES,
+        "archive_remote": {"BACKEND": "django.core.files.storage.FileSystemStorage", "OPTIONS": {"location": tmp_path / "bucket"}},
+    }
+    fixture = Path(__file__).parent / "fixtures/redirected-image"
+    record = json.loads((fixture / "response.json").read_text())
+    snapshot.url = "https://github.com/baidu/Unlimited-OCR"
+    snapshot.permissions = "public"
+    snapshot.save(update_fields=["url", "permissions"])
+    article = snapshot.output_dir / "defuddle/content.html"
+    article.parent.mkdir(parents=True)
+    article.write_bytes(gzip.decompress((fixture / "content.html.gz").read_bytes()))
+    image = snapshot.output_dir / "responses" / record["path"]
+    image.parent.mkdir(parents=True)
+    shutil.copyfile(fixture / "image.png", image)
+    index = snapshot.output_dir / "responses/index.jsonl"
+    index.write_text(json.dumps(record) + "\n")
+    snapshot.write_index_jsonl()
+    assert snapshot.seal()
+    reconcile(storages["archive"], {})
+    # A second server starts with none of the producer's local files.
+    for path in (image, article, index):
+        assert (tmp_path / "bucket" / path.relative_to(CONSTANTS.ARCHIVE_DIR)).read_bytes() == path.read_bytes()
+        path.unlink()
+    host = get_snapshot_host(str(snapshot.id))
+    page = client.get("/defuddle/content.html", HTTP_HOST=host)
+    assert page.status_code == 200
+    payload = b"".join(page.streaming_content) if page.streaming else page.content
+    assert image.name.encode() in payload
+    assert not image.exists()
+    response = client.get("/responses/" + record["path"].removeprefix("./"), HTTP_HOST=host)
+    assert response.status_code == 200
+    assert hashlib.sha256(b"".join(response.streaming_content)).hexdigest() == record["responseSha256"]

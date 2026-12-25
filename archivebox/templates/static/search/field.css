@@ -26,6 +26,8 @@
     .abx-search-field .query:empty::before { content: attr(data-placeholder); color: var(--abx-muted); pointer-events: none; }
     .abx-search-field .filter-badge { display: inline-block; max-inline-size: 100%; vertical-align: baseline; line-height: 1.4; border-radius: 4px; background: var(--abx-chip); color: var(--abx-chip-ink); padding: 0 4px; }
     .abx-search-field .host-filter { color: light-dark(#305e60,#b6dddd); background: light-dark(#e1f1ef,#284345); }
+    .abx-search-field .django-filter { color: light-dark(#79500c,#ffda8a); background: light-dark(#fff2ce,#49391e); }
+    .abx-search-field [data-icon]::before { content: attr(data-icon); display: inline-block; width: 15px; line-height: 15px; text-align: center; }
     .abx-search-field .filter-badge .badge-icon { display: inline-block; width: 19px; height: 15px; vertical-align: text-bottom; user-select: none; pointer-events: none; }
     .abx-search-field .filter-badge .badge-icon svg { display: block; transform: translateY(-1px); }
     .abx-search-field .boolean { color: var(--abx-logic); background: var(--abx-logic-bg); padding: 1px 4px; border-radius: 3px; font-size: .85em; font-weight: 600; }
@@ -56,10 +58,10 @@
     .abx-search-field .feedback { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 12px; color: var(--abx-muted); font-size: 12px; overflow-wrap: anywhere; }
     .abx-search-field .feedback:not(:empty) { margin: 6px 1px 0; }
     .abx-search-field .match-count { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--abx-fg); }
-    .abx-search-field .precedence-hint { margin: 5px 1px 0; color: var(--abx-muted); font-size: 12px; }
     .abx-search-field .django-operators { flex-wrap: wrap; row-gap: 2px; }
     .abx-search-field [hidden] { display: none !important; }
     @container (max-width: 680px) {
+      .abx-search-field .lookup-prefix { display: none; }
       .abx-search-field .django-operators { display: grid; grid-template-columns: 15px minmax(0, 1fr); row-gap: 2px; }
       .abx-search-field .django-operators .suggestion-name:has(+ .suggestion-detail) { max-width: none; }
       .abx-search-field .suggestion.django-operators .suggestion-detail {
@@ -84,15 +86,15 @@
 
 .abx-search-field .suggestions {position:absolute; top:100%; left:0; width:100%; z-index:1001;}
 /* Keep suggestions in the dialog flow on browsers without anchored popovers. */
-dialog .abx-search-field { anchor-name: --abx-search-field; }
-dialog .abx-search-field .suggestions { position: static; }
-dialog .abx-search-field .suggestion-detail { min-width: 0; white-space: normal; }
-dialog .abx-search-field .suggestions[popover] {
+:is(dialog, .editor-body) .abx-search-field { anchor-name: --abx-search-field; }
+:is(dialog, .editor-body) .abx-search-field .suggestions { position: static; }
+:is(dialog, .editor-body) .abx-search-field .suggestion-detail { min-width: 0; white-space: normal; }
+:is(dialog, .editor-body) .abx-search-field .suggestions[popover] {
   position: fixed; position-anchor: --abx-search-field; position-visibility: anchors-visible;
   inset: auto; left: anchor(left); top: anchor(bottom); width: anchor-size(width);
   margin: 5px 0; padding: 0; color: inherit;
 }
-dialog .abx-search-field .suggestions[popover][data-above] { top: auto; bottom: anchor(top); }
+:is(dialog, .editor-body) .abx-search-field .suggestions[popover][data-above] { top: auto; bottom: anchor(top); }
 .abx-search-field [hidden] {display:none !important;}
 .abx-search-field:not([data-ready]) .enhanced {display:none;}
 .abx-search-field .feedback:empty {display:none;}

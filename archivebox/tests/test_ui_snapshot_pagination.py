@@ -60,6 +60,65 @@ def test_cold_snapshot_list_uses_existing_statistics_for_total_and_page_links(ad
     assert not any("COUNT(*)" in query["sql"] and 'FROM "core_snapshot"' in query["sql"] for query in queries)
 
 
+def test_pending_layout_uses_the_first_collection_sample(admin_client, paginated_snapshots):
+    from datetime import timedelta
+
+    from django.core.cache import caches
+    from django.utils import timezone
+    from archivebox.config import CONSTANTS
+    from archivebox.core.models import Snapshot
+    from archivebox.core.takeover_util import RUNNER_ACTIVE_WORKER_TYPE
+    from archivebox.machine.models import Machine, Process
+    from archivebox.workers.models import ACTIVE_STATE_LEASE_SECONDS
+
+    from archivebox.tests.test_ui_admin_links import _create_machine
+
+    machine = Machine.current()
+    Process.objects.create(machine=machine, process_type="server", status="running")
+    # Replaced containers can leave running server rows behind. An idle
+    # server's runner, on the other hand, still renews its heartbeat.
+    retired, idle = _create_machine(), _create_machine()
+    Machine.objects.filter(pk=idle.pk).update(stats={"node": "idle", "archivebox_version": "0.9.5"})
+    past = timezone.now() - timedelta(hours=1)
+    for peer in (retired, idle):
+        server = Process.objects.create(machine=peer, process_type="server", status="running", created_at=past)
+        Process.objects.filter(pk=server.pk).update(modified_at=past)
+    Process.objects.create(machine=idle, process_type="orchestrator", status="running", created_at=past)
+    expired = Process.objects.create(machine=retired, process_type="orchestrator", worker_type=RUNNER_ACTIVE_WORKER_TYPE, status="running")
+    Process.objects.filter(pk=expired.pk).update(modified_at=timezone.now() - timedelta(seconds=ACTIVE_STATE_LEASE_SECONDS + 1))
+    Snapshot.objects.filter(title="Capture 0").update(fs_version="0.9.0")
+    caches["progress"].clear()
+    try:
+        url = reverse("admin:core_snapshot_changelist")
+        page = admin_client.get(url, HTTP_HOST=ADMIN_TEST_HOST)
+        assert page.status_code == 200
+        for thread in threads():
+            if thread.name == "collection-summary":
+                thread.join(timeout=10)
+                assert not thread.is_alive()
+        # A cold page must have somewhere to put the first background result.
+        html = page.content.decode().split('id="archivebox-migrations"', 1)[1].split("</details>", 1)[0]
+        assert 'aria-label="Filesystem migration"' in html and "FS pending" in html
+        assert "0.9.0" in html and "0.9.5" in html
+        assert "abx-db" not in html and "core." not in html
+        assert "archivebox update" not in html and "Stop servers" not in html
+        poll = admin_client.get(reverse("live_progress"), {"metrics": "1", "poll": "1"}, HTTP_HOST=ADMIN_TEST_HOST)
+        name = machine.stats.get("node") or machine.hostname
+        assert poll.json()["collection"]["nodes"] == {name: CONSTANTS.VERSION, "idle": "0.9.5"}
+        sample = poll.json()["collection"]["migration"]
+        assert (sample["done"], sample["total"]) == (122, 123)
+        assert not sample.get("rate")
+        assert b'data-done="122"' in admin_client.get(url, HTTP_HOST=ADMIN_TEST_HOST).content
+        # The live version index wins over a cached, unfinished progress sample.
+        Snapshot.objects.filter(title="Capture 0").update(fs_version=Snapshot._fs_current_version())
+        page = admin_client.get(url, HTTP_HOST=ADMIN_TEST_HOST)
+        assert page.status_code == 200
+        assert b"abx-chip serving" in page.content
+        assert b'class="abx-state"' not in page.content and b"FS pending" not in page.content
+    finally:
+        caches["progress"].clear()
+
+
 def test_unfiltered_snapshot_list_reuses_collection_total_without_starting_a_second_count(admin_client, admin_user, paginated_snapshots):
     from threading import current_thread
 
@@ -195,6 +254,24 @@ def test_plain_scope_counts_use_existing_membership_indexes(admin_client, crawl,
         response = admin_client.get(reverse("admin:core_snapshot_changelist"), params, HTTP_HOST=ADMIN_TEST_HOST)
     assert response.status_code == 200
     changelist = response.context_data["cl"]
+    assert not changelist.result_count_exact and changelist.pagination_pending
+    assert changelist.result_count == 51 and len(changelist.result_list) == 50
+    assert changelist.next_page_url and b"data-pagination-pending" in response.content
+    tables = (Snapshot._meta.db_table, SnapshotTag._meta.db_table)
+    assert not any("COUNT(" in q["sql"].upper() and any(f'"{table}"' in q["sql"] for table in tables) for q in queries)
+    if is_tag:
+        assert not any(query["sql"].startswith('SELECT DISTINCT "core_snapshot"."id" AS "pk"') for query in queries), (
+            "A single tag cannot duplicate snapshots during ID selection"
+        )
+    with CaptureQueriesContext(connection) as queries:
+        footer = admin_client.get(
+            reverse("admin:core_snapshot_changelist"),
+            params,
+            HTTP_HOST=ADMIN_TEST_HOST,
+            HTTP_X_ARCHIVEBOX_SEARCH_FRAGMENT="pagination",
+        )
+    assert footer.status_code == 200
+    changelist = footer.context["cl"]
     assert changelist.display_result_count == 123
     assert changelist.result_count_exact
     assert changelist.display_num_pages == 3
@@ -202,7 +279,6 @@ def test_plain_scope_counts_use_existing_membership_indexes(admin_client, crawl,
         "p": ["3"],
         **{key: [value] for key, value in params.items()},
     }
-    tables = (Snapshot._meta.db_table, SnapshotTag._meta.db_table)
     counts = [
         query["sql"] for query in queries if "COUNT(" in query["sql"].upper() and any(f'"{table}"' in query["sql"] for table in tables)
     ]
@@ -215,9 +291,6 @@ def test_plain_scope_counts_use_existing_membership_indexes(admin_client, crawl,
         assert "SCAN core_snapshot" not in plan, plan
     if is_tag:
         assert '"core_snapshot"' not in counts[0], "Count indexed membership rows without fetching each snapshot"
-        assert not any(query["sql"].startswith('SELECT DISTINCT "core_snapshot"."id" AS "pk"') for query in queries), (
-            "A single tag cannot duplicate snapshots during ID selection"
-        )
 
 
 def test_related_tag_lookup_keeps_distinct_matches_for_multiple_values(admin_client, paginated_snapshots):
@@ -258,6 +331,49 @@ def test_snapshot_tag_id_lookup_keeps_django_policy(admin_client, admin_user, rf
     request.user = admin_user
     for lookup, value in (("title__exact", "Capture title"), ("tags__name__exact", "Tag name")):
         assert model_admin.lookup_allowed(lookup, value, request) == ModelAdmin.lookup_allowed(model_admin, lookup, value, request)
+
+
+def test_viewer_waits_for_scroll_between_pages(live_server, browser_runtime, admin_user, crawl):
+    from playwright.sync_api import expect, sync_playwright
+
+    from archivebox.core.models import Folder, Snapshot
+    from archivebox.machine.models import Machine
+
+    port = urlsplit(live_server.url).port
+    machine = Machine.current()
+    machine.config = {**machine.config, "BASE_URL": f"http://archivebox.localhost:{port}", "SNAPSHOTS_PER_PAGE": 2}
+    machine.save(update_fields=["config"])
+    folder = Folder.objects.create(name="Discussions", rules={"viewer": "sociallist"})
+    for item in (1, 2, 3, 4, 5, 6):
+        Snapshot.objects.create(crawl=crawl, url=f"https://news.ycombinator.com/item?id={item}", title=f"Discussion {item}")
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=str(browser_runtime["chrome_binary"]), args=browser_runtime["chrome_args"])
+        page = browser.new_page(viewport={"width": 1400, "height": 1000})
+        url = f"http://admin.archivebox.localhost:{port}/admin/core/snapshot/"
+        page.goto(f"http://admin.archivebox.localhost:{port}/admin/login/?next=/admin/core/snapshot/")
+        page.locator("#id_username").fill(admin_user.username)
+        page.locator("#id_password").fill("testpassword")
+        page.get_by_role("button", name="Log in", exact=True).click()
+        page.goto(f"{url}?folder={folder.pk}&o=4")
+        rows = page.locator("[data-snapshot-rows] > [data-snapshot-id]")
+        expect(rows.first).to_be_visible()
+        link = page.locator(f'[data-folder-id="{folder.pk}"] a.folder-link')
+        link.hover()
+        page.mouse.wheel(0, 240)
+        page.wait_for_load_state("networkidle")
+        expect(rows).to_have_count(2)
+        assert link.evaluate("a => getComputedStyle(a.parentElement).cursor") == "pointer"
+        # A short page has no scrollbar. A wheel gesture over the visible
+        # rows should still load one more page, with the same folder and sort.
+        rows.first.hover()
+        with page.expect_request(lambda r: parse_qs(urlsplit(r.url).query).get("p") == ["2"]) as more:
+            page.mouse.wheel(0, 240)
+        assert parse_qs(urlsplit(more.value.url).query) == {"folder": [str(folder.pk)], "o": ["4"], "p": ["2"]}
+        expect(rows).to_have_count(4)
+        page.wait_for_load_state("networkidle")
+        expect(rows).to_have_count(4)
+        browser.close()
 
 
 @pytest.mark.parametrize("scope", [None, "folder", "tag", "tags__id__exact"])

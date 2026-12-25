@@ -1,57 +1,27 @@
 import json
-from contextlib import contextmanager
 from copy import copy
 from html import unescape
 from time import monotonic
 
 from django import forms
 from django.apps import apps
-from django.contrib import admin
 from django.core import signing
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import connections, IntegrityError, OperationalError, router, transaction
+from django.db import IntegrityError, OperationalError, router, transaction
 from django.db.models import Exists, Max, OuterRef, Q
 from django.http import JsonResponse, HttpResponseNotAllowed
 from django.shortcuts import get_object_or_404
 from django.template.loader import render_to_string
 from django.urls import path
 
+from archivebox.core.permissions import scoped_records
+from archivebox.core.admin_permissions import PermissionsAdminMixin
 from archivebox.core.models import Folder, Snapshot
 from archivebox.core.widgets import FolderPicker
+from archivebox.misc.db import preview_query_budget, preview_timed_out
+from archivebox.plugins.discovery import get_snapshot_list_views
+from archivebox.plugins.documentation import get_plugin_documentation
 from archivebox.uuid_compat import compact_uuid
-
-
-@contextmanager
-def _preview_query_budget(using, milliseconds=200):
-    """Do not let a typed predicate or an unindexed sort monopolize the DB."""
-    connection = connections[using]
-    if connection.vendor == "sqlite":
-        connection.ensure_connection()
-        raw = connection.connection
-        deadline = monotonic() + milliseconds / 1000
-        raw.set_progress_handler(lambda: int(monotonic() >= deadline), 1_000)
-        try:
-            yield
-        finally:
-            raw.set_progress_handler(None, 0)
-    else:
-        nested = connection.in_atomic_block
-        with transaction.atomic(using=using):
-            with connection.cursor() as cursor:
-                # SET LOCAL lasts until the outer transaction commits. Restore
-                # its deadline on success; PostgreSQL restores it on rollback.
-                if nested:
-                    cursor.execute("SHOW statement_timeout")
-                    previous = cursor.fetchone()[0]
-                cursor.execute("SELECT set_config('statement_timeout', %s, true)", [f"{milliseconds}ms"])
-                yield
-                if nested:
-                    cursor.execute("SELECT set_config('statement_timeout', %s, true)", [previous])
-
-
-def _preview_timed_out(error):
-    cause = error.__cause__
-    return getattr(cause, "sqlite_errorcode", None) == 9 or getattr(cause, "sqlstate", None) == "57014"
 
 
 def _preview_page(base, matches, ordering, size, after=None, shown=()):
@@ -61,10 +31,10 @@ def _preview_page(base, matches, ordering, size, after=None, shown=()):
         # walking the library in display order. Bound the initial sort so a slow
         # plan cannot consume the entire interactive preview budget.
         try:
-            with _preview_query_budget(using, 90):
+            with preview_query_budget(using, 90):
                 return list(matches.order_by(*ordering).values_list("pk", flat=True)[:size]), None
         except OperationalError as error:
-            if not _preview_timed_out(error):
+            if not preview_timed_out(error):
                 raise
 
     # Evaluate the exact predicate only for the next ordered candidate window.
@@ -81,10 +51,10 @@ def _preview_page(base, matches, ordering, size, after=None, shown=()):
         probe = ordered.filter(pk__in=candidates).annotate(_matches=Exists(candidate))
         try:
             milliseconds = max(1, round((deadline - monotonic()) * 1000))
-            with _preview_query_budget(using, milliseconds):
+            with preview_query_budget(using, milliseconds):
                 rows = list(probe.values_list("pk", "_matches"))
         except OperationalError as error:
-            if not _preview_timed_out(error):
+            if not preview_timed_out(error):
                 raise
             # A later window may have had only a few milliseconds left. Give
             # it a fresh request, reducing it only if a full budget was spent.
@@ -122,15 +92,28 @@ class FolderForm(forms.ModelForm):
         model = Folder
         fields = ("name", "parent", "rules")
 
+    def clean_rules(self):
+        rules = self.cleaned_data["rules"]
+        if isinstance(rules, dict) and "viewer" in rules:
+            viewer = rules["viewer"]
+            # A plugin can be uninstalled after the folder was saved. Allow
+            # an unchanged choice on moves, but only offer registered views.
+            if not isinstance(viewer, str) or (
+                viewer not in get_snapshot_list_views() and viewer != (self.instance.rules or {}).get("viewer")
+            ):
+                raise ValidationError("Choose an available viewer.")
+        return rules
 
-class FolderAdmin(admin.ModelAdmin):
+
+class FolderAdmin(PermissionsAdminMixin):
+    permission_choices = Folder._meta.get_field("permissions").choices
     change_form_template = "admin/archivebox_change_form.html"
     change_list_template = "admin/core/folder/change_list.html"
-    list_display = ("name", "parent", "position", "created_by")
+    list_display = ("name", "permissions_badge", "parent", "position", "created_by")
     list_select_related = ("parent", "created_by")
     list_editable = ("position",)
     search_fields = ("name",)
-    fields = ("name", "parent", "rules", "position", "created_by")
+    fields = ("name", "permissions", "parent", "rules", "position", "created_by")
     readonly_fields = ("created_by",)
 
     def save_model(self, request, obj, form, change):
@@ -165,7 +148,7 @@ class FolderAdmin(admin.ModelAdmin):
         except ValueError:
             return JsonResponse({"error": "Invalid folder."}, status=400)
         if request.method == "GET":
-            folder = get_object_or_404(Folder, pk=folder_id)
+            folder = get_object_or_404(self.get_queryset(request), pk=folder_id)
             snapshot_admin = self.admin_site.get_model_admin(Snapshot)
             can_delete_snapshots = snapshot_admin.has_view_or_change_permission(request) and snapshot_admin.has_delete_permission(request)
             if not (
@@ -322,7 +305,7 @@ class FolderAdmin(admin.ModelAdmin):
         current = None
         if folder_id := request.GET.get("folder_id"):
             try:
-                current = Folder.objects.select_related("parent").filter(pk=compact_uuid(folder_id)).first()
+                current = self.get_queryset(request).select_related("parent").filter(pk=compact_uuid(folder_id)).first()
             except ValueError:
                 return JsonResponse({"error": "Invalid folder."}, status=400)
         if current and not self.has_view_or_change_permission(request, current):
@@ -353,12 +336,21 @@ class FolderAdmin(admin.ModelAdmin):
             )
             for label, values in saved.items()
         }
+        owner_html = ""
+        if current and current.is_default:
+            plugin = current.plugin
+            owner_html = render_to_string(
+                "core/plugin_owner.html",
+                {"plugin": plugin, "url": get_plugin_documentation(plugin)["docs_url"] if plugin else "", "show_label": True},
+            )
         return JsonResponse(
             {
+                "owner_html": owner_html,
                 "fields": fields,
                 "related_selected": selected,
                 "related_fields": relations,
                 "sort_fields": RuleQuery.sort_fields(),
+                "viewers": {name: {"title": view["title"], "query": view["query"]} for name, view in get_snapshot_list_views().items()},
                 "operators": OPERATORS,
                 "parent_choice": Folder.picker_choices([current.parent])[0] if current and current.parent_id else None,
                 "rules": current.rules if current else None,
@@ -405,25 +397,26 @@ class FolderAdmin(admin.ModelAdmin):
         folder.rules = rules
         using = router.db_for_read(Snapshot)
         try:
-            with _preview_query_budget(using):
+            with preview_query_budget(using):
                 folders = {str(item.pk): item for item in self.get_queryset(request)}
                 folders[str(folder.pk)] = folder
                 validator = RuleQuery(folders.values(), validate=True)
                 validator.folder(folder.pk)
                 ordering = RuleQuery.ordering(folder)
-                # A top-six preview never needs to evaluate the proposed larger
-                # limit. Keep referenced folders' limits and ordering intact.
                 size = min(rules.get("limit", 6), 6) - len(shown)
-                folder.rules = {key: value for key, value in rules.items() if key != "limit"}
+                # Only a viewer filtering the limited selection needs the
+                # original boundary. Otherwise the top six matches suffice.
+                if not RuleQuery.viewer_query(rules):
+                    folder.rules = {key: value for key, value in rules.items() if key != "limit"}
                 compiler = RuleQuery(folders.values())
-                base = Snapshot.objects.using(using)
-                matches = base.filter(compiler.folder(folder.pk))
+                base = scoped_records(request.user, Snapshot.objects.using(using))
+                matches = RuleQuery.filter_viewer(base.filter(compiler.folder(folder.pk)), rules)
             ids, window = _preview_page(base, matches, ordering, size, window, shown)
             rows = base.only("id", "title", "url", "created_at").in_bulk(ids)
         except (TypeError, ValidationError) as error:
             return JsonResponse({"error": " ".join(error.messages) if isinstance(error, ValidationError) else "Invalid rules."}, status=400)
         except OperationalError as error:
-            if not _preview_timed_out(error):
+            if not preview_timed_out(error):
                 raise
             return JsonResponse({"error": "Preview timed out."}, status=503)
         shown.extend(pk.hex for pk in ids if pk in rows)
@@ -453,8 +446,8 @@ class FolderAdmin(admin.ModelAdmin):
         if placement not in {"inside", "before", "after"}:
             return JsonResponse({"error": "Invalid folder move."}, status=400)
         with transaction.atomic():
-            folder = get_object_or_404(Folder.objects, pk=folder_id)
-            target = get_object_or_404(Folder, pk=target_id) if target_id else None
+            folder = get_object_or_404(scoped_records(request.user, Folder.objects.all(), "change"), pk=folder_id)
+            target = get_object_or_404(scoped_records(request.user, Folder.objects.all(), "change"), pk=target_id) if target_id else None
             if target == folder or (not target and placement != "inside"):
                 return JsonResponse({"error": "Choose another folder."}, status=400)
             folder.parent = target if placement == "inside" else target.parent
@@ -462,7 +455,7 @@ class FolderAdmin(admin.ModelAdmin):
                 folder.full_clean()
             except ValidationError as error:
                 return JsonResponse({"error": " ".join(error.messages)}, status=400)
-            siblings = list(Folder.objects.filter(parent=folder.parent).exclude(pk=folder.pk))
+            siblings = list(scoped_records(request.user, Folder.objects.all(), "change").filter(parent=folder.parent).exclude(pk=folder.pk))
             index = len(siblings) if placement == "inside" else next(i for i, sibling in enumerate(siblings) if sibling.pk == target.pk)
             if placement == "after":
                 index += 1
@@ -508,6 +501,7 @@ class FolderAdmin(admin.ModelAdmin):
                 return JsonResponse({"error": "Choose a folder to rename."}, status=400)
             return self.rename_folder(request, folder)
         form = FolderForm(request.POST, instance=folder)
+        form.fields["parent"].queryset = scoped_records(request.user, Folder.objects.all(), "change")
         if not form.is_valid():
             return JsonResponse({"error": " ".join(error for errors in form.errors.values() for error in errors)}, status=400)
         folder = form.save(commit=False)
@@ -523,7 +517,7 @@ class FolderAdmin(admin.ModelAdmin):
             page_request.GET = request.GET.copy()
             page_request.GET["folder"] = str(folder.pk)
             page_request.GET.pop("cursor", None)
-            page = sidebar_page(page_request, mode="folders", folder_tree=Folder.tree())
+            page = sidebar_page(page_request, mode="folders", folder_tree=Folder.tree(folders=self.get_queryset(request)))
             result["folder_html"] = render_to_string(
                 "core/folder_tree.html",
                 {"folder_tree": page["sidebar_folder_tree"], "selected_folder": request.GET.get("folder", "")},

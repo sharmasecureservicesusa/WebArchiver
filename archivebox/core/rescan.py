@@ -2,7 +2,9 @@
 
 import json
 import os
+import re
 import uuid
+from collections import Counter
 from itertools import groupby
 from pathlib import Path
 
@@ -17,21 +19,24 @@ from archivebox.core.models import ArchiveResult, Snapshot
 from archivebox.crawls.models import Crawl
 from archivebox.misc.util import parse_date
 from archivebox.misc.progress import current_progress, track
-from archivebox.uuid_compat import compact_uuid
 
 
 def _directories(parent: Path):
     # Names encode dates / UUIDv7 creation time. Newest first within each
     # subtree, with bounded memory and no traversal into plugin payloads.
-    with os.scandir(parent) as entries:
-        paths = [Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)]
+    try:
+        with os.scandir(parent) as entries:
+            paths = [Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)]
+    except FileNotFoundError:
+        # A move or eviction can remove a parent after it was enumerated.
+        return
     yield from sorted(paths, key=lambda path: path.name, reverse=True)
 
 
-def _snapshot_directories(reverse=False):
+def capture_directories(kind, reverse=False):
     dates = []
     for user in _directories(CONSTANTS.USERS_DIR):
-        root = user / CONSTANTS.SNAPSHOTS_DIR_NAME
+        root = user / kind
         if root.is_symlink() or not root.is_dir():
             continue
         dates.extend(_directories(root))
@@ -65,7 +70,7 @@ def _restore_dates(obj, record):
 def _reconcile_unattributed_output_size(snapshot: Snapshot, directory: Path) -> bool:
     # Legacy imports can retain payloads without any recoverable extractor
     # history. Count their bytes without inventing successful ArchiveResults.
-    if snapshot.status != "sealed" or snapshot.archiveresult_set.exists():
+    if snapshot.status != "sealed" or ArchiveResult.objects.filter(snapshot_id=snapshot.pk).exists():
         return False
     generated = {CONSTANTS.JSON_INDEX_FILENAME, CONSTANTS.JSONL_INDEX_FILENAME, CONSTANTS.HTML_INDEX_FILENAME}
     output_size = sum(
@@ -82,7 +87,17 @@ def _reconcile_unattributed_output_size(snapshot: Snapshot, directory: Path) -> 
     return updated
 
 
-def _reconcile_directory(directory: Path, *, repair_unattributed_size: bool = False) -> str:
+def _rescan_outputs(directory: Path) -> None:
+    results = ArchiveResult.objects.filter(snapshot_id=uuid.UUID(directory.name))
+    counts = Counter(result.plugin for result in results)
+    for result in results:
+        # A directory walk can repair a single result. With siblings it would
+        # replace each distinct manifest with every file from the same plugin.
+        if counts[result.plugin] == 1:
+            result.update_output_metadata_from_filesystem(snapshot_dir=directory, full_scan=True)
+
+
+def _reconcile_directory(directory: Path) -> str:
     snapshot_id = uuid.UUID(directory.name)
     snapshot = Snapshot.objects.select_related("crawl__created_by").filter(pk=snapshot_id).first()
     if (
@@ -106,8 +121,7 @@ def _reconcile_directory(directory: Path, *, repair_unattributed_size: bool = Fa
             raise ValueError("missing index.jsonl; cannot reconstruct an unknown or active snapshot")
         snapshot.write_index_jsonl(output_dir=directory)
         snapshot.reconcile_filesystem_links()
-        if repair_unattributed_size:
-            _reconcile_unattributed_output_size(snapshot, directory)
+        _reconcile_unattributed_output_size(snapshot, directory)
         return "Repaired"
 
     # JSONL records are delimited by LF, not Unicode separators inside strings.
@@ -123,8 +137,15 @@ def _reconcile_directory(directory: Path, *, repair_unattributed_size: bool = Fa
         raise ValueError("snapshot ID conflicts with directory name")
     if record.get("status") != "sealed":
         raise ValueError("snapshot is not sealed; finish the source capture first")
-    if record.get("fs_version") not in {Snapshot._fs_current_version(), *Snapshot._FS_VERSION_MIGRATION_PATHS}:
+    version = record.get("fs_version")
+    if version not in {Snapshot._fs_current_version(), *Snapshot._FS_VERSION_MIGRATION_PATHS} and not re.fullmatch(
+        Snapshot._FS_TIMESTAMP_VERSION,
+        str(version),
+    ):
         raise ValueError("unsupported filesystem version")
+    from archivebox.misc.progress import observe_layout
+
+    observe_layout("Disk", version)
     crawl_id = uuid.UUID(record["crawl_id"])
     owner = directory.parents[3].name
     crawl_records = [item for item in records if item.get("type") == "Crawl" and uuid.UUID(item["id"]) == crawl_id]
@@ -226,23 +247,33 @@ def _reconcile_directory(directory: Path, *, repair_unattributed_size: bool = Fa
     # Re-merging source tags here would undo destination removals and renames.
     for result in pending:
         snapshot._create_archive_result_if_missing(result, {}, preserve_identity=bool(result.get("id")))
-    if any(not result.get("id") for result in pending):
+    idless = any(not result.get("id") for result in pending)
+    if idless:
         snapshot.hydrate_archiveresult_output_metadata(snapshot_dir=directory)
-        snapshot.write_index_jsonl(output_dir=directory)
+    if pending:
+        # Inserts add each result's bytes independently. Count shared files
+        # once for the whole import, just as we do when sealing a capture.
+        ArchiveResult.refresh_snapshot_output_sizes({snapshot.pk}, snapshot_dir=directory)
     tags_changed = set(snapshot.tags.values_list("name", flat=True)) != set(Crawl.parse_tag_names(record.get("tags") or ""))
-    if tags_changed:
+    if idless or tags_changed:
         # Maintenance projects DB edits back to disk. Do not make web tag edits
         # wait for remote storage, or treat the stale export as an edit itself.
+        if pending:
+            snapshot.refresh_from_db(fields=["output_size"])
         snapshot.write_index_jsonl(output_dir=directory)
     # Crawl.output_dir trusts the DB too; link a legacy crawl at its canonical name.
     snapshot.crawl.migrate_legacy_output_dir()
-    link = Path(snapshot.crawl.output_dir) / "snapshots" / snapshot.extract_domain_from_url(snapshot.url) / compact_uuid(snapshot.id).hex
+    link = Path(snapshot.crawl.output_dir) / "snapshots" / snapshot.extract_domain_from_url(snapshot.url) / snapshot_id.hex
     links_ok = link.is_symlink() and link.resolve() == directory.resolve()
     if not links_ok:
         snapshot.reconcile_filesystem_links()
     if snapshot.fs_migration_needed:
         snapshot.migrate_filesystem_to_current_version(source_dir=directory)
-    size_changed = repair_unattributed_size and _reconcile_unattributed_output_size(snapshot, directory)
+    if imported or pending:
+        from archivebox.storage.inventory import register_local_snapshot
+
+        register_local_snapshot(snapshot)
+    size_changed = _reconcile_unattributed_output_size(snapshot, directory)
     if imported:
         _restore_dates(snapshot, record)
     if imported_crawl:
@@ -252,32 +283,25 @@ def _reconcile_directory(directory: Path, *, repair_unattributed_size: bool = Fa
     return "Imported" if imported else "Repaired" if pending or tags_changed or not links_ok or size_changed else "Unchanged"
 
 
-def reconcile_known_snapshots(snapshots, wait_for_turn=None, *, repair_unattributed_size=False):
+def reconcile_known_snapshots(snapshots, wait_for_turn=None):
     """Explicit metadata / asset repair; normal updates never call this scan."""
-    from contextlib import nullcontext
-
     import click
 
     from archivebox.crawls.locks import crawl_lifecycle_lock
-    from archivebox.misc.db import uses_crawl_claims
 
     for snapshot in track(snapshots.filter(status="sealed").paged_iterator(), "Reconciling"):
         if wait_for_turn:
             wait_for_turn()
-        # --index-only can run online. Reconciliation also writes files, and
-        # the prefetched owner can have changed since this page was loaded.
-        shared = uses_crawl_claims()
-        with crawl_lifecycle_lock(str(snapshot.crawl_id), blocking=False) if shared else nullcontext(True) as claimed:
+        with crawl_lifecycle_lock(str(snapshot.crawl_id), blocking=False) as claimed:
             if not claimed:
                 raise click.ClickException(f"Crawl {snapshot.crawl_id} is busy. Retry after its current operation finishes.")
-            if shared:
-                snapshot = (
-                    Snapshot.objects.select_related("crawl__created_by")
-                    .filter(pk=snapshot.pk, status="sealed", crawl_id=snapshot.crawl_id)
-                    .first()
-                )
-                if snapshot is None:
-                    continue
+            snapshot = (
+                Snapshot.objects.select_related("crawl__created_by")
+                .filter(pk=snapshot.pk, status="sealed", crawl_id=snapshot.crawl_id)
+                .first()
+            )
+            if snapshot is None:
+                continue
             if snapshot.fs_migration_needed:
                 snapshot.migrate_filesystem_to_current_version()
             directory = Path(snapshot.output_dir)
@@ -287,13 +311,12 @@ def reconcile_known_snapshots(snapshots, wait_for_turn=None, *, repair_unattribu
                 if snapshot.downloaded_at is None and not snapshot.archiveresult_set.exists():
                     continue
                 raise ValueError(f"Missing snapshot directory: {directory}")
-            _reconcile_directory(directory, repair_unattributed_size=repair_unattributed_size)
-            for result in snapshot.archiveresult_set.all():
-                result.update_output_metadata_from_filesystem(snapshot_dir=directory, full_scan=True)
+            _reconcile_directory(directory)
+            _rescan_outputs(directory)
 
 
 def rescan_snapshots(wait_for_turn=None, reverse=False, scan_legacy=None):
-    stats = dict.fromkeys(("Imported", "Repaired", "Unchanged", "Skipped", "Errors"), 0)
+    stats: dict[str, int] = dict.fromkeys(("Imported", "Repaired", "Unchanged", "Skipped", "Errors"), 0)
     print("[*] Rescanning snapshot directories (O(N), orphans first; completed records are reused)...")
     # The set already retains all IDs. Stream them without also filling the
     # QuerySet result cache before displaying the first count.
@@ -313,16 +336,15 @@ def rescan_snapshots(wait_for_turn=None, reverse=False, scan_legacy=None):
                 print(f"[yellow]    Unresolved legacy snapshot: {err}[/yellow]")
         # Count directories as they stream past, without walking storage again.
         label = "Checking" if existing else "Finding orphans in"
-        for directory in track(_snapshot_directories(reverse=reverse), label, unit="folders"):
+        for directory in track(capture_directories(CONSTANTS.SNAPSHOTS_DIR_NAME, reverse=reverse), label, unit="folders"):
             if (directory.name.replace("-", "") in known) != existing:
                 continue
             if wait_for_turn:
                 wait_for_turn()
             try:
-                outcome = _reconcile_directory(directory, repair_unattributed_size=True)
+                outcome = _reconcile_directory(directory)
                 if outcome != "Skipped" and directory.name.replace("-", "") in known:
-                    for result in ArchiveResult.objects.filter(snapshot_id=uuid.UUID(directory.name)):
-                        result.update_output_metadata_from_filesystem(snapshot_dir=directory, full_scan=True)
+                    _rescan_outputs(directory)
                 stats[outcome] += 1
                 if outcome not in {"Unchanged", "Skipped"} and not current_progress.get():
                     print(f"    {outcome}: {directory}")

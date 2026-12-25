@@ -354,9 +354,9 @@ def _result(snapshot, plugin, status=ArchiveResult.StatusChoices.SUCCEEDED, *, h
 
 @pytest.fixture
 def list_collection(admin_user, db):
-    crawl = Crawl.objects.create(urls="https://list-results.example", created_by=admin_user, config={"PERMISSIONS": "public"})
+    crawl = Crawl.objects.create(urls="https://sqlite.org", created_by=admin_user, config={"PERMISSIONS": "public"})
     sealed = Snapshot.objects.create(
-        url="https://list-results.example/article",
+        url="https://sqlite.org/article",
         title="Sealed list row",
         crawl=crawl,
         status=Snapshot.StatusChoices.SEALED,
@@ -364,20 +364,17 @@ def list_collection(admin_user, db):
     _result(
         sealed,
         "wget",
-        output_str="wget/list-results.example/article.html",
+        output_str="wget/sqlite.org/article.html",
         output_files={
-            "list-results.example/article.html": {"size": 5000, "mimetype": "text/html"},
-            **{
-                f"list-results.example/assets/{index}.js": {"size": index, "mimetype": "text/javascript"}
-                for index in range(BIG_MANIFEST_ENTRIES)
-            },
+            "sqlite.org/article.html": {"size": 5000, "mimetype": "text/html"},
+            **{f"sqlite.org/assets/{index}.js": {"size": index, "mimetype": "text/javascript"} for index in range(BIG_MANIFEST_ENTRIES)},
         },
     )
     _result(
         sealed,
         "responses",
         hook="24",
-        output_str="responses/list-results.example/article",
+        output_str="responses/sqlite.org/article",
         output_files={
             **{
                 f"all/20261012T000000__GET__{index}.png": {"size": 900 + index, "mimetype": "image/png"}
@@ -404,7 +401,7 @@ def list_collection(admin_user, db):
     _result(sealed, "git", ArchiveResult.StatusChoices.QUEUED)
 
     started = Snapshot.objects.create(
-        url="https://list-results.example/live",
+        url="https://sqlite.org/live",
         title="Started list row",
         crawl=crawl,
         status=Snapshot.StatusChoices.STARTED,
@@ -451,6 +448,17 @@ def _row(html, marker):
     return next(row for row in re.findall(r"<tr\b.*?</tr>", html, re.S) if marker in row)
 
 
+def assert_folder_visibility_query(sql):
+    # Media folders inspect manifests inside EXISTS. Verify the actual result
+    # shape so even an aliased manifest or result body cannot ride along.
+    assert "EXISTS" in sql and "output_str" not in sql
+    with connection.cursor() as cursor:
+        cursor.execute(sql)
+        assert [column[0] for column in cursor.description] == ["pk", "matches"]
+        rows = cursor.fetchall()
+        assert rows and all(matches in (0, 1) for _, matches in rows)
+
+
 def _manifests_shipped(captured_queries):
     """Re-run the page's one ArchiveResult query: {(plugin, status): manifest JSON it returned}."""
     result_queries = [query["sql"] for query in captured_queries if 'FROM "core_archiveresult"' in query["sql"]]
@@ -459,7 +467,7 @@ def _manifests_shipped(captured_queries):
     probes = [sql for sql in result_queries if sql.startswith('SELECT "core_folder".')]
     assert len(probes) <= 1
     for sql in probes:
-        assert "EXISTS" in sql and "output_files" not in sql and "output_str" not in sql
+        assert_folder_visibility_query(sql)
     result_queries = [sql for sql in result_queries if sql not in probes]
     assert len(result_queries) == 1, "icons, sizes, favicons, thumbnails and progress must share one ArchiveResult query"
     with connection.cursor() as cursor:
@@ -470,10 +478,10 @@ def _manifests_shipped(captured_queries):
             # complete batches, including unchanged manifest projection rules.
             batches = [(snapshot_id, json.loads(batch)) for snapshot_id, batch in rows]
             assert len(batches) == len({snapshot_id for snapshot_id, _ in batches})
-            assert all(batch and all(len(row) == 7 for row in batch) for _, batch in batches)
+            assert all(batch and all(len(row) == 8 for row in batch) for _, batch in batches)
             rows = [(snapshot_id, *row) for snapshot_id, batch in batches for row in batch]
-            owners = ArchiveResult.objects.filter(pk__in=[row[1] for row in rows]).values_list("id", "snapshot_id")
-            assert {row[1]: row[0] for row in rows} == {pk.hex: owner.hex for pk, owner in owners}
+            owners = ArchiveResult.objects.filter(pk__in=[row[1] for row in rows]).values_list("id", "snapshot_id", "hook_name")
+            assert {row[1]: (row[0], row[8]) for row in rows} == {pk.hex: (owner.hex, hook) for pk, owner, hook in owners}
         # values_list order: snapshot_id, id, plugin, status, output_size, output_str, output_files
         return {(row[2], row[3]): row[6] for row in rows}
 
@@ -644,7 +652,7 @@ def test_admin_icon_order_counts_all_hook_files_once(client, admin_user, list_co
     assert plugins.index("chrome") < plugins.index("hashes")
 
 
-@pytest.mark.parametrize("title", [None, "Pending...", "https://list-results.example/article", "Saved title"])
+@pytest.mark.parametrize("title", [None, "Pending...", "https://sqlite.org/article", "Saved title"])
 def test_admin_untitled_url_opens_snapshot_details(client, admin_user, list_collection, title):
     snapshot = list_collection[0]
     Snapshot.objects.filter(pk=snapshot.pk).update(title=title)
@@ -845,7 +853,7 @@ def test_favicon_fallbacks_request_each_saved_path_once(client, admin_user, list
 
     public_snapshot = list_collection[0]
     private_snapshot = Snapshot.objects.create(
-        url="https://list-results.example/private",
+        url="https://sqlite.org/private",
         title="Private archived favicon",
         crawl=public_snapshot.crawl,
         status=Snapshot.StatusChoices.SEALED,
@@ -921,4 +929,13 @@ def test_public_progress_shares_the_list_bar_and_only_sends_changed_outputs(clie
     assert "screenshot/screenshot.png" in url and 'data-tooltip="Images"' in files
     refresh = client.get(f"/progress.json?rows={started.pk}:{version}", HTTP_HOST=WEB_TEST_HOST)
     assert refresh.json()[str(started.pk)] == [status, bar, title, "", None, version, kind]
+    # A second capture can replace the bytes at the same path. Only its
+    # publication should refresh the image, not unrelated successful outputs.
+    _result(started, "title", output_str="SQLite")
+    changed = client.get(f"/progress.json?rows={started.pk}:{version}", HTTP_HOST=WEB_TEST_HOST).json()[str(started.pk)]
+    assert changed[3] == "" and changed[4] is not None
+    _result(started, "screenshot", hook="55", output_str="screenshot/screenshot.png", output_files={"screenshot.png": {"size": 4096}})
+    updated = client.get(f"/progress.json?rows={started.pk}:{changed[5]}", HTTP_HOST=WEB_TEST_HOST).json()[str(started.pk)]
+    assert "screenshot/screenshot.png" in updated[3] and updated[3] != url
+    assert client.get(f"/progress.json?rows={started.pk}:{updated[5]}", HTTP_HOST=WEB_TEST_HOST).json()[str(started.pk)][3:5] == ["", None]
     assert client.get(f"/progress.json?poll=1&rows={started.pk}", HTTP_HOST=WEB_TEST_HOST).status_code == 403

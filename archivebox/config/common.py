@@ -157,6 +157,19 @@ _MACHINE_ONLY_PLUGIN_RUNTIME_KEYS = frozenset(
 
 
 @cache
+def plugin_execution_maps():
+    """App plugins can share execution settings between Machines and Personas."""
+    from .schema import PLUGIN_CONFIG_SCHEMAS, SYSTEM_PLUGIN_NAMES
+
+    return {
+        key: prop
+        for name in SYSTEM_PLUGIN_NAMES
+        for key, prop in PLUGIN_CONFIG_SCHEMAS.get(name, {}).get("properties", {}).items()
+        if prop.get("type") == "object" and prop.get("x-scope") == _SCOPE_CRAWL_EXECUTION
+    }
+
+
+@cache
 def machine_only_config_keys() -> frozenset[str]:
     """Machine owns service settings, not shared capture dependencies."""
     from .schema import PLUGIN_CONFIG_SCHEMAS, SYSTEM_PLUGIN_NAMES
@@ -166,7 +179,11 @@ def machine_only_config_keys() -> frozenset[str]:
     return (
         _MACHINE_ONLY_CORE_KEYS
         | _MACHINE_ONLY_PLUGIN_RUNTIME_KEYS
-        | frozenset(input_name for key in owned.keys() - shared.keys() for input_name in (key, *(owned[key].get("x-aliases") or ())))
+        | frozenset(
+            input_name
+            for key in owned.keys() - shared.keys() - plugin_execution_maps().keys()
+            for input_name in (key, *(owned[key].get("x-aliases") or ()))
+        )
     )
 
 
@@ -181,11 +198,14 @@ def host_config_keys() -> frozenset[str]:
 def _plugin_sensitive_config_keys() -> frozenset[str]:
     from .schema import PLUGIN_CONFIG_SCHEMAS
 
-    sensitive_keys: set[str] = set()
-    for prop_key, prop_schema in _plugin_config_properties(PLUGIN_CONFIG_SCHEMAS).items():
-        if isinstance(prop_schema, Mapping) and prop_schema.get("x-sensitive"):
-            sensitive_keys.add(str(prop_key))
-    return frozenset(sensitive_keys)
+    # Any plugin may mark a shared setting sensitive. Flattening a second
+    # time here would also discard all but the last declaration of the key.
+    return frozenset(
+        str(key)
+        for schema in PLUGIN_CONFIG_SCHEMAS.values()
+        for key, prop in schema.get("properties", {}).items()
+        if isinstance(prop, Mapping) and prop.get("x-sensitive")
+    )
 
 
 def is_sensitive_config_key(key: str) -> bool:
@@ -915,6 +935,7 @@ def get_config(
     Explicit environment settings win at execution time. When freezing a
     crawl, omit this node's environment so it stays local to this process.
     """
+    from pydantic._internal._utils import deep_update
     from .configset import RUNTIME_REPORTING_CONFIG_KEYS, BaseConfigSet, decode_config_inputs
     from .constants import CONSTANTS
     from .schema import _BOOL_ADAPTER, ArchiveBoxBaseConfig, ArchiveBoxConfig
@@ -1007,8 +1028,6 @@ def get_config(
             base_config_payload.update(dict(base_config))
         config_data.update(normalize_runtime_config(base_config_payload, exclude_runtime_derived=True, json_safe=False))
     else:
-        from pydantic._internal._utils import deep_update
-
         inputs = deep_update(decode_config_inputs(ArchiveBoxConfig, persisted), env)
         legacy_permissions = permissions_from_legacy_public_flags(inputs)
         if legacy_permissions:
@@ -1050,6 +1069,11 @@ def get_config(
                 for key, value in persona_config.items()
                 if scope_by_key.get(key) == _SCOPE_CRAWL_EXECUTION or key not in crawl_keys
             }
+        # Merge individual overrides so an unrelated Machine setting survives.
+        for key in plugin_execution_maps().keys() & persona_config.keys():
+            base = scope_overrides.get(key, config_data.get(key))
+            if isinstance(base, dict) and isinstance(persona_config[key], dict):
+                persona_config[key] = deep_update(base, persona_config[key])
         scope_overrides.update(persona_config)
 
     if crawl is not None and crawl.config and not crawl_config_base:
@@ -1139,6 +1163,10 @@ def get_config(
                     config_data.pop(enabled_key, None)
 
     config_data = decode_config_inputs(ArchiveBoxConfig, config_data)
+
+    for key, prop in plugin_execution_maps().items():
+        if isinstance(values := config_data.get(key), dict):
+            config_data[key] = deep_update(prop.get("default", {}), values)
 
     config = ArchiveBoxConfig.model_validate(config_data)
     if config.SERVER_SECURITY_MODE == "auto":

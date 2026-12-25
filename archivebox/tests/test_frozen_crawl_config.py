@@ -48,6 +48,58 @@ def _persona(user, *, name="Frozen Persona", secret=SENSITIVE_SECRET, user_agent
     return persona
 
 
+def test_crawl_algorithm_is_independent_of_depth(archivebox_db):
+    from archivebox.config.common import get_config
+    from archivebox.crawls.models import Crawl
+
+    user = _user()
+    for depth in (0, 1, 2):
+        crawl = Crawl.objects.create(urls="https://archivebox.io/", created_by=user, max_depth=depth)
+        assert get_config(crawl=crawl).CRAWL_ALGORITHM == "urls-all-at-once"
+
+    crawl = Crawl.objects.create(urls="https://archivebox.io/", created_by=user, max_depth=2, config={"CRAWL_ALGORITHM": "urls-one-by-one"})
+    assert get_config(crawl=crawl).CRAWL_ALGORITHM == "urls-one-by-one"
+
+
+def test_default_url_denylist_is_inherited_and_crawl_rules_extend_it(archivebox_db):
+    from archivebox.config.common import get_config
+    from archivebox.crawls.models import Crawl
+    from archivebox.machine.models import Machine
+
+    user = _user()
+    machine = Machine.current()
+    machine.config = {**machine.config, "DEFAULT_URL_DENYLIST": r"/machine$"}
+    machine.save(update_fields=["config"])
+    root = "https://archivebox.io/"
+    crawl = Crawl.objects.create(urls=root, created_by=user, config={"URL_DENYLIST": r"/extra$"})
+    assert not crawl.url_passes_filters(root + "machine")
+    assert not crawl.url_passes_filters(root + "extra")
+    assert crawl.config["URL_DENYLIST"] == r"/extra$"
+    assert crawl.get_url_denylist(use_effective_config=True) == [r"/machine$", r"/extra$"]
+
+    persona = _persona(user)
+    persona.config["DEFAULT_URL_DENYLIST"] = "cdn.archivebox.io\n/persona$"
+    persona.save(update_fields=["config"])
+    crawl = Crawl.objects.create(urls=root, created_by=user, persona=persona, max_depth=1, config={"URL_DENYLIST": r"/extra$"})
+    parent = crawl.create_snapshots_from_urls()[0]
+    persona.config["DEFAULT_URL_DENYLIST"] = ""
+    persona.save(update_fields=["config"])
+    crawl.refresh_from_db()
+    assert crawl.config["DEFAULT_URL_DENYLIST"] == "cdn.archivebox.io\n/persona$"
+    assert crawl.url_passes_filters(root + "machine")
+    assert not crawl.url_passes_filters(root + "persona")
+    assert not crawl.url_passes_filters(root + "extra")
+    assert not crawl.url_passes_filters("https://cdn.archivebox.io/assets")
+    assert get_config(crawl=crawl).URL_DENYLIST_PTN.search(root + "persona")
+    assert get_config(crawl=crawl).URL_DENYLIST_PTN.search(root + "extra")
+    records = [{"url": root + path} for path in ("persona", "extra", "news")]
+    assert [s.url for s in crawl.create_discovered_snapshots(parent, records, depth=1)] == [root + "news"]
+    crawl.set_url_filters("", "")
+    crawl.save(update_fields=["config"])
+    assert not crawl.url_passes_filters(root + "persona")
+    assert crawl.url_passes_filters(root + "extra")
+
+
 def test_crawl_save_freezes_full_raw_persona_config_and_redacts_public_serialization(archivebox_db):
     from archivebox.config.common import SENSITIVE_CONFIG_VALUE_REDACTED, get_config
     from archivebox.crawls.models import Crawl

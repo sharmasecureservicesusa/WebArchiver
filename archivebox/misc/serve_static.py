@@ -697,6 +697,12 @@ def _build_directory_zip_response(
     )
 
 
+def favicon_content_type(data: bytes, default: str = "image/x-icon") -> str:
+    # The capture retains the .ico filename even for SVG. Browsers need the
+    # SVG MIME type both on disk and when the live worker supplies the bytes.
+    return "image/svg+xml" if re.search(rb"<svg(?:\s|>)", data[:4096]) else default
+
+
 def _file_type(name: str) -> tuple[str | None, str | None]:
     # yt-dlp keeps a resumable prefix under the final name plus ".part".
     # Only infer media types, never promote incomplete HTML or scripts.
@@ -1399,14 +1405,18 @@ def _apply_archive_replay_headers(
     if not is_archive_replay:
         return response
 
+    config = config or get_config(resolve_plugins=False, **config_kwargs)
     original_url = getattr(request, "archivebox_snapshot_url", "")
     if original_url and not response.streaming and response.get("Content-Type", "").startswith("text/html") and response.content:
-        response.content = add_replay_document_metadata(response.content.decode(response.charset), original_url)
+        response.content = add_replay_document_metadata(
+            response.content.decode(response.charset),
+            original_url,
+            scriptless=config.SHOULD_NEUTER_RISKY_REPLAY and not trusted_viewer,
+        )
         if "Content-Length" in response:
             response["Content-Length"] = str(len(response.content))
     response.headers["X-Robots-Tag"] = "noindex, follow"
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    config = config or get_config(resolve_plugins=False, **config_kwargs)
     response.headers.setdefault("X-ArchiveBox-Security-Mode", config.SERVER_SECURITY_MODE)
     if not config.SHOULD_NEUTER_RISKY_REPLAY:
         return response
@@ -1746,12 +1756,8 @@ def _serve_static_response(
                     config=config,
                 )
 
-    # Captured favicons retain the conventional .ico filename even when a site
-    # returns SVG. Browsers cannot decode SVG served as image/x-icon.
     if display_path.suffix.lower() == ".ico":
-        icon_head = read_source(4096)
-        if re.search(rb"<svg(?:\s|>)", icon_head):
-            content_type = "image/svg+xml"
+        content_type = favicon_content_type(read_source(4096), content_type or "image/x-icon")
     # yt-dlp description sidecars have no standard mimetypes mapping; serving
     # them as octet-stream makes browsers download instead of displaying text.
     preserve_plain_text = display_path.suffix.lower() in {".log", ".sh", ".jsonl", ".description"}
@@ -1794,9 +1800,11 @@ def _serve_static_response(
         and not content_type.startswith("image/svg+xml")
     )
     preview_as_image_html = bool(request.GET.get("preview")) and not thumbnail and content_type.startswith("image/")
-    # Respect the If-Modified-Since header for non-markdown responses.
+    # If-None-Match takes precedence. A replacement can share the old file's
+    # second-resolution mtime even though its result and ETag have changed.
     if (
         check_modified_since
+        and not request.META.get("HTTP_IF_NONE_MATCH")
         and not request.GET.get("preview")
         and not enrich_document
         and not content_type.startswith(("text/plain", "text/html"))
@@ -2242,7 +2250,11 @@ def _serve_static_response(
         response.headers["Cache-Control"] = f"{cache_policy}, max-age=31536000, immutable"
     else:
         response.headers["Cache-Control"] = f"{cache_policy}, max-age=60, stale-while-revalidate=300"
-    if is_text_like:
+    # The admin player links directly to a different snapshot origin, where
+    # browsers ignore the download attribute unless the server opts in.
+    if request.GET.get("raw") == "1" and request.GET.get("download") == "1":
+        response.headers["Content-Disposition"] = cast(str, content_disposition_header(True, display_path.name))
+    elif is_text_like:
         response.headers["Content-Disposition"] = cast(str, content_disposition_header(False, display_path.name))
     if content_type.startswith("image/"):
         response.headers["Cache-Control"] = f"{cache_policy}, max-age=604800, immutable"
@@ -2326,7 +2338,7 @@ def serve_static(request, path, version=None, **kwargs):
     """
 
     normalized_path = posixpath.normpath(path).lstrip("/")
-    from archivebox.core.staticfiles import _VALIDATED_STATIC_SOURCE, uses_default_staticfiles_sources
+    from archivebox.core.staticfiles import _BUILTIN_STATIC_ROOT, _VALIDATED_STATIC_SOURCE, uses_default_staticfiles_sources
 
     qualified = getattr(request, "scope", {}).get(_VALIDATED_STATIC_SOURCE)
     absolute_path = qualified[1] if qualified and qualified[0] == normalized_path else finders.find(normalized_path)
@@ -2356,6 +2368,10 @@ def serve_static(request, path, version=None, **kwargs):
         # changing the URL, even if the current result is a built-in file.
         immutable = version == cache_key and not request.GET and not settings.DEBUG and uses_default_staticfiles_sources()
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if immutable else "public, no-cache"
+        # Sandboxed file listings load the UI font from an opaque origin.
+        # Match the installed file so overrides keep their own origin policy.
+        if source.suffix == ".woff2" and source.parent == _BUILTIN_STATIC_ROOT / "fonts" / "open-sans":
+            response.headers["Access-Control-Allow-Origin"] = "*"
     return response
 
 

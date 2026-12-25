@@ -1,4 +1,4 @@
-"""Seed the sidebar once, while a new collection still has only Inbox."""
+"""Install editable smart folders once for new and existing collections."""
 
 from django.db import migrations
 from django.utils import timezone
@@ -23,6 +23,7 @@ telegram.org reddit.com redd.it news.ycombinator.com youtube.com youtu.be tiktok
 tumblr.com pinterest.com snapchat.com discord.com discord.gg twitch.tv quora.com stackoverflow.com stackexchange.com lemmy.world
 lobste.rs slashdot.org metafilter.com digg.com meetup.com nextdoor.com medium.com substack.com flickr.com imgur.com
 weibo.com wechat.com qq.com vk.com douyin.com bilibili.com zhihu.com line.me kakaotalk.com dev.to
+telegram.me telegram.dog pin.it bsky.social vimeo.com discourse.org
 """
 
 
@@ -30,31 +31,96 @@ def domains(hosts):
     return "domain:" + ",".join(f"*.{host}" for host in hosts.split())
 
 
+# Bare "mail" and "calendar" also match newspapers and event listings.
+# Scope other hosts to successful captures by the specific plugin.
+EMAIL_AND_CALENDAR = {
+    "query": (
+        "domain__istartswith:mail. OR domain__istartswith:calendar. "
+        "OR archiveresult__email__status__exact:succeeded OR archiveresult__calendar__status__exact:succeeded"
+    ),
+}
+
+
 def create_default_folders(apps, schema_editor):
+    from archivebox.plugins.discovery import get_plugin_apps
+
     alias = schema_editor.connection.alias
     Folder = apps.get_model("core", "Folder")
     folders = Folder.objects.using(alias)
-    # Folders are collection-wide. Do not add anything on login or disturb
-    # an existing archive, including one whose owner removed or renamed Inbox.
-    if apps.get_model("core", "Snapshot").objects.using(alias).exists():
-        return
-    if list(folders.values_list("name", flat=True)[:2]) != ["📥 Inbox"]:
-        return
+    # All collections get the fixtures on upgrade, regardless of their contents.
+    # Match by path and set defaults only on insert. Neither startup nor login
+    # should undo an owner's later edits, reordering or deletions.
+    folders.get_or_create(
+        parent=None,
+        name="⭐️ Favorites",
+        defaults={"position": 1, "rules": {"field": "tags__name", "lookup": "icontains", "value": "⭐"}},
+    )
 
-    folders.create(name="⭐️ Favorites", position=1, rules={"field": "tags__name", "lookup": "icontains", "value": "⭐"})
+    def viewer_rules(viewer, fallback):
+        from archivebox.plugins.discovery import get_snapshot_list_views
+
+        # An older plugin bundle may lack a viewer. Keep the folder searchable
+        # there, without pinning a second filter when the viewer is installed.
+        return {"viewer": viewer} if viewer in get_snapshot_list_views() else {"viewer": viewer, "query": fallback}
 
     def group(name, position, children):
-        parent = folders.create(name=name, position=position, rules={"field": "folder", "lookup": "in_children", "value": "self"})
-        folders.bulk_create([Folder(parent=parent, position=i, name=label, rules=rules) for i, (label, rules) in enumerate(children)])
+        container = {"field": "folder", "lookup": "in_children", "value": "self"}
+        # A manual folder can own captures. Giving it children would change
+        # its meaning, so follow the Inbox migration's naming convention.
+        for label in (name, f"{name} (smart)"):
+            parent, _ = folders.get_or_create(parent=None, name=label, defaults={"position": position, "rules": container})
+            # Mirror Folder.is_container on the historical model. An extra
+            # query changes membership, so never add children to that rule.
+            if parent.rules and {k: v for k, v in parent.rules.items() if k not in {"limit", "sort", "viewer"}} == container:
+                break
+        else:
+            return
+        # Years is one dated set, not a rolling calendar. If 0069 seeded it
+        # last year, 0070 must not append a sixth year or undo later edits.
+        if name == "Years" and folders.filter(parent=parent).exists():
+            return
+        existing = set(folders.filter(parent=parent, name__in=[label for label, _ in children]).values_list("name", flat=True))
+        folders.bulk_create(
+            [
+                Folder(parent=parent, position=i, name=label, rules=rules)
+                for i, (label, rules) in enumerate(children)
+                if label not in existing
+            ],
+        )
+
+    # Read the original plugin fixtures here, before 0070 checks for missing
+    # children. Re-seeding them in a later migration would undo deletions.
+    viewers = [
+        # The viewer supplies its own filetype filter. Saving a second
+        # query here would keep filtering by the old type after a switch.
+        ("🎥 Videos", {"viewer": "vidgrid"}),
+        ("🎵 Music", {"viewer": "musiclist"}),
+        ("🎙️ Podcasts", {"viewer": "podcastlist"}),
+        ("📄 PDFs", {"viewer": "pdfgrid"}),
+        ("📖 Articles", {"viewer": "articlegrid"}),
+        (
+            "💬 Social Media",
+            viewer_rules(
+                "sociallist",
+                domains(SOCIAL) + " OR plugins:forumdl OR plugins:telegram OR plugins:whatsapp OR plugins:pinterest OR plugins:gallerydl",
+            ),
+        ),
+    ]
+
+    # Earlier bundles and collections with an unavailable viewer still
+    # need the fallback search. Never let a separate plugin occupy its slot.
+    apps = get_plugin_apps()
+    for i, (_, rules) in enumerate(viewers):
+        if row := getattr(apps.get(rules["viewer"]), "MEDIA_FOLDER", None):
+            viewers[i] = (row["name"], row["rules"])
 
     group(
         "🗂️ Media Types",
         2,
         [
             ("📰 News", {"query": f"domain:news,journal,times OR plugins:readability OR {domains(NEWS)}"}),
-            ("🎥 Videos", {"query": "(domain:*.youtube.com,*.youtu.be,*.vimeo.com OR plugins:ytdlp) AND output_size__gte:50MB"}),
-            ("💬 Social Media", {"query": domains(SOCIAL)}),
-            ("✉️ Email & Calendar", {"query": "domain:mail OR plugins:email OR plugins:calendar OR url:calendar"}),
+            *viewers,
+            ("✉️ Email & Calendar", EMAIL_AND_CALENDAR),
             (
                 "👾 Developer",
                 {
@@ -81,6 +147,12 @@ def create_default_folders(apps, schema_editor):
     )
     year = timezone.now().year
     group("Years", 4, [(str(y), {"query": f"bookmarked:{y}"}) for y in range(year, year - 5, -1)])
+
+    if schema_editor.connection.vendor == "sqlite":
+        # Only Folder rows can acquire new foreign keys. A collection-wide
+        # check would scan every capture and result while holding the writer.
+        schema_editor.connection.check_constraints(table_names=[Folder._meta.db_table])
+        schema_editor.checked_foreign_keys = True
 
 
 class Migration(migrations.Migration):

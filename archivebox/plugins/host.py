@@ -1,7 +1,34 @@
 """ArchiveBox data and request operations supplied to plugin web integrations."""
 
+import json
+import os
 from io import BytesIO
+from pathlib import Path
 from uuid import UUID
+
+
+def plugin_command_env(config=None) -> dict[str, str]:
+    """Serialize resolved application config for a standalone plugin command."""
+    from abx_dl.models import PluginEnv
+    from abxpkg import BinProvider
+    from archivebox.config.common import get_config
+
+    config = config or get_config()
+    env: dict[str, str] = {}
+    for key, value in config.items():
+        key = str(key)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            env[key] = "true" if value else "false"
+        elif isinstance(value, (dict, list, tuple)):
+            env[key] = json.dumps(value)
+        elif isinstance(value, (str, int, float, os.PathLike)):
+            env[key] = str(value)
+    # Use the same runtime bootstrap as hooks so the installation's abxpkg
+    # entrypoint remains available even without an activated virtualenv.
+    return BinProvider.build_exec_env(base_env=PluginEnv.model_validate(dict(os.environ)).to_env(), extra_env=env)
+
 
 PROCESS_RECORD_FIELDS = (
     "id",
@@ -33,6 +60,13 @@ class ArchiveBoxHost:
     def __init__(self, *, detail_request=None, detail_snapshot=None):
         self._detail_request = detail_request
         self._detail_snapshot = detail_snapshot
+
+    @property
+    def machine_id(self):
+        from archivebox.config.constants import CONSTANTS
+        from archivebox.misc.db import uses_crawl_claims
+
+        return CONSTANTS.MACHINE_ID if uses_crawl_claims() else None
 
     def plugin_catalog(self):
         from archivebox.plugins.discovery import get_plugin_catalog
@@ -130,10 +164,23 @@ class ArchiveBoxHost:
             directories = crawl.output_dir_candidates
             config = get_config(crawl=crawl, resolve_plugins=False)
             context = {"id": str(crawl.id)}
+        tmp_dir = config.TMP_DIR
+        if snapshot_id is not None and request.GET.get("machine"):
+            import re
+            from archivebox.config.constants import CONSTANTS
+
+            # A load balancer can send the JPEG request to a different node.
+            # Only substitute a machine prefix in a machine-scoped runtime
+            # directory. The authorized snapshot still determines the file.
+            machine = request.GET["machine"]
+            if not re.fullmatch(r"[0-9a-f]{8}", machine):
+                raise Http404("Invalid machine")
+            if tmp_dir.name == CONSTANTS.MACHINE_ID:
+                tmp_dir = tmp_dir.with_name(machine)
         return {
             **context,
             "output_dirs": [str(path) for path in directories],
-            "tmp_dir": str(config.TMP_DIR),
+            "tmp_dir": str(tmp_dir),
         }
 
     def websocket_request(self, scope):
@@ -491,6 +538,60 @@ class ArchiveBoxHost:
             "children": [record(row) for row in children],
         }
 
+    def snapshot_outlinks(self, request, *, snapshot_id):
+        """Sample saved links only for the detail card's authorized snapshot."""
+        from archivebox.core.permissions import can_view_snapshot
+        from archivebox.search.outlinks import read_links
+        from archivebox.storage.backends import archive_storage
+
+        snapshot = self._detail_snapshot if request is self._detail_request else None
+        if snapshot is None or str(snapshot.pk) != str(snapshot_id) or not can_view_snapshot(request, snapshot):
+            return []
+        storage = archive_storage()
+        directories = [path.relative_to(storage.location) for path in snapshot.storage_path_candidates()]
+        # A card only needs a sample. Use the search reader's bounds and
+        # never download a whole URL list to render a thumbnail on a peer.
+        budget = 64 * 1024
+        sample = read_links(storage.location, directories, byte_limit=budget, file_limit=3)
+        if sample["links"] or storage.remote is None:
+            return sample["links"]
+        return self._remote_outlinks(snapshot, budget=budget, file_limit=3)
+
+    @staticmethod
+    def _remote_outlinks(snapshot, *, budget, file_limit):
+        """Read only saved URL outputs for an already authorized capture on a peer."""
+        from archivebox.plugins.url_outputs import parse_url_output
+        from archivebox.storage.backends import archive_storage, valid_name
+        from archivebox.storage.models import File
+        from archivebox.storage.replay import RemoteFileReader
+
+        storage = archive_storage()
+        if storage.remote is None:
+            return []
+        directories = [path.relative_to(storage.location) for path in snapshot.storage_path_candidates()]
+        links = set()
+        rows = File.objects.filter(snapshot=snapshot, path__endswith="/urls.jsonl", size__gt=0).order_by("path")
+        for path, size in rows.values_list("path", "size")[:file_limit]:
+            if not valid_name(path) or Path(path).parent.parent not in directories:
+                continue
+            reader = RemoteFileReader(Path(storage.location) / path)
+            reader.stop = min(size, budget)
+            try:
+                reader.open()
+                data = b"".join(reader)
+            except OSError:
+                continue
+            budget -= reader.stop
+            if len(data) < size:
+                data = data[: data.rfind(b"\n") + 1]
+            for line in data.splitlines():
+                record = parse_url_output(line.decode("utf-8", errors="replace"), Path(path).parent.name)
+                if record and record["url"].lower().startswith(("http://", "https://")):
+                    links.add(record["url"])
+            if not budget:
+                break
+        return sorted(links)
+
     def snapshot_neighborhood_records(self, request, *, ids=(), urls=()):
         """Resolve an admin's small set of exact capture IDs and link URLs."""
         from functools import partial
@@ -518,15 +619,17 @@ class ArchiveBoxHost:
         requested_ids = tuple(dict.fromkeys(UUID(str(pk)) for pk in ids[:limit]))
         by_id = {snapshot.pk: snapshot for snapshot in queryset.filter(pk__in=requested_ids)}
         captures = [by_id[pk] for pk in requested_ids if pk in by_id]
-        for url in dict.fromkeys(urls[:limit]):
-            if len(captures) == limit:
-                break
-            # Limit at the indexed exact URL lookup; never take URLs outside
-            # the caller's input or enumerate a global URL/neighborhood index.
-            if snapshot := queryset.filter(url=url).order_by("-created_at", "-pk").first():
-                if snapshot.pk not in by_id:
-                    captures.append(snapshot)
-                    by_id[snapshot.pk] = snapshot
+        requested_urls = tuple(dict.fromkeys(urls[:limit]))
+        if requested_urls and len(captures) < limit:
+            from django.db.models import Subquery
+
+            # A wide fanout is mostly misses. Resolve one stream batch per
+            # round trip while retaining the newest capture for each exact URL.
+            latest = Snapshot.objects.order_by("-created_at", "-pk").values("pk")
+            ids_by_url = [Subquery(latest.filter(url=url)[:1]) for url in requested_urls]
+            matches = {snapshot.url: snapshot for snapshot in queryset.filter(pk__in=ids_by_url).order_by()}
+            captures.extend(matches[url] for url in requested_urls if url in matches and matches[url].pk not in by_id)
+            captures = captures[:limit]
 
         records = []
         for snapshot in captures:
@@ -556,6 +659,9 @@ class ArchiveBoxHost:
                     "output_dir": str(directories[0]),
                     "paths": [],
                     "saved_url_outputs": partial(self._saved_url_outputs, directories),
+                    # Only expanded nodes need file reads. The last hop still gets
+                    # capture metadata without opening local or remote artifacts.
+                    "remote_outlinks": partial(self._remote_outlinks, snapshot, budget=256 * 1024, file_limit=6),
                     "parent_id": str(parent.pk) if parent else None,
                     "parent_url": parent.url if parent else None,
                     "parents": [{"id": key, "url": value} for key, value in parents.items()],
@@ -588,6 +694,81 @@ class ArchiveBoxHost:
 
         self._require_collection_admin(request)
         return {url: domain_label_from_key(key) for url in urls[:256] if (key := domain_key_from_url(url))}
+
+    def save_plugin_config(self, request, plugin, values):
+        from archivebox.config.schema import PLUGIN_CONFIG_SCHEMAS
+        from archivebox.machine.models import Machine
+
+        self._require_collection_admin(request)
+        if not values.keys() <= PLUGIN_CONFIG_SCHEMAS[plugin]["properties"].keys():
+            raise ValueError("Unknown plugin setting")
+        # Another server worker may have edited unrelated settings since startup.
+        machine = Machine.current_readonly() or Machine.current()
+        machine.config = {**(machine.config or {}), **values}
+        machine.save(update_fields=["config", "modified_at"])
+
+    @staticmethod
+    def recent_hook_starts(seconds, *, persona_setting=None):
+        """Read recent hook counts and any outstanding server deadlines."""
+        from datetime import timedelta
+        from django.conf import settings
+        from django.db import DatabaseError, connections
+        from django.db.models import Count, Min, Max, Q
+        from django.utils import timezone
+        from archivebox.config.common import normalize_runtime_config
+        from archivebox.core.domain_grouping import domain_authority_from_key, domain_label_from_key
+        from archivebox.core.models import ArchiveResult
+        from archivebox.plugins.discovery import current_process_attributes, plugin_operation
+
+        now = timezone.now()
+        recent = Q(start_ts__gt=now - timedelta(seconds=seconds))
+        fields = ["process__iface__ip_public", "snapshot__reversed_domain"]
+        if persona_setting:
+            fields += ["snapshot__crawl__persona__name", f"snapshot__crawl__persona__config__{persona_setting}"]
+        # Both timestamps are indexed. Aggregate before crossing the DB boundary
+        # and exclude URL filter decisions, which never spawned a hook process.
+        # Older results also used retry_at to park completed work indefinitely.
+        # Only a failed hook with a retry hint reports a server deadline. Apply
+        # this to the aggregate too, since recent starts include all statuses.
+        deadline = Q(retry_at__gt=now, status=ArchiveResult.StatusChoices.FAILED, output_json__has_key="retry_at")
+        query = ArchiveResult.objects.filter(recent | deadline, process_id__isnull=False).order_by().values_list(*fields)
+        # The bandwidth reader runs outside Django's request lifecycle. Close
+        # its own connection after materializing the batch, never the UI's.
+        try:
+            # A background sample can outlive the scheduling pass that requested
+            # it. Give the aggregate query its own operation in the reader thread.
+            with plugin_operation(
+                "ArchiveBoxHost.recent_hook_starts",
+                normalize_runtime_config(settings.CONFIG),
+                attributes=current_process_attributes(),
+            ):
+                rows = list(
+                    query.annotate(
+                        total=Count("id", filter=recent),
+                        first=Min("start_ts", filter=recent),
+                        until=Max("retry_at", filter=deadline),
+                    ),
+                )
+        except DatabaseError:
+            if persona_setting:
+                raise
+            return []
+        finally:
+            if not persona_setting:
+                connections.close_all()
+        return [
+            (
+                ip,
+                domain_label_from_key(key),
+                count,
+                first.timestamp() if first else now.timestamp(),
+                until.timestamp() if until else 0,
+                *persona,
+                domain_authority_from_key(key) if until else None,
+            )
+            for ip, key, *persona, count, first, until in rows
+            if key
+        ]
 
     def process_records(self, request, *, after=None, ids=(), limit=128):
         """Bounded current-machine processes plus newly created lifecycle rows."""

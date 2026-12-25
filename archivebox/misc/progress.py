@@ -18,9 +18,17 @@ from rich.table import Column
 current_progress: ContextVar["MigrationProgress | None"] = ContextVar("current_progress", default=None)
 
 
+def migration_remaining(done, total, elapsed):
+    """A missing or exhausted estimate cannot predict completion."""
+    if total and 0 < done < total and elapsed > 0:
+        return max(1, round(elapsed * (total - done) / done))
+    return None
+
+
 class MigrationProgress:
     def __init__(self, label: str, total: int | None = None, unit: str = ""):
         self.live: Live | None = None
+        self.layouts = {}
         self.unit = unit
         self.reset(label, total)
 
@@ -99,9 +107,8 @@ class MigrationProgress:
             text = f"~{int(percent):2}%" if self.estimated else f"{int(percent):3}%"
             if not self.live:
                 label += f" ({text.replace(' ', '')})"
-            if 250 <= done < total:
-                remaining = elapsed * (total - done) / done
-                eta = str(timedelta(seconds=max(1, round(remaining)))).removeprefix("0:")
+            if done >= 250 and (remaining := migration_remaining(done, total, elapsed)):
+                eta = str(timedelta(seconds=remaining)).removeprefix("0:")
                 label += f"  ETA {eta}"
         else:
             if unit:
@@ -110,8 +117,10 @@ class MigrationProgress:
             # finished (or impose a deadline) based on time alone.
             if done >= 250 and unit and unit != "VM steps" and elapsed > 0:
                 label += f"  {done / elapsed:,.0f}/s"
-            percent = 99 if total else 100 * elapsed / (elapsed + 10)
-            text = f"~{int(percent):2}%"
+            # Unknown work has no meaningful percentage. Pulse until the
+            # next measured batch instead of inferring progress from time.
+            percent = 0
+            text = str(timedelta(seconds=int(elapsed)))
         return label, percent, text
 
     def report(self, stop, interval):
@@ -120,8 +129,7 @@ class MigrationProgress:
         started = monotonic()
         while not stop.wait(interval):
             with suppress(Exception):
-                # Keep one elapsed clock across migrations and batches. Omit
-                # the animated bar's time-based percentage for unknown totals.
+                # Keep one elapsed clock across migrations and batches.
                 label, _, _ = self.status()
                 elapsed = timedelta(seconds=int(monotonic() - started))
                 print(f"[{elapsed}] {label}", file=sys.stderr, flush=True)
@@ -131,6 +139,7 @@ class MigrationProgress:
             label, percent, text = self.status()
             if self.bar.finished and percent < 100:
                 self.bar.reset(self.task)
+            self.bar.tasks[0].total = 100 if text.endswith("%") else None
             self.bar.update(self.task, description=label, completed=percent, percent=text)
         return self.bar
 
@@ -191,7 +200,14 @@ class DatabaseProgress(MigrationProgress):
     steps = 0
     postgres_sample = None
     read = None
-    migration = False
+    migration = ""
+    step = steps_total = plan_started = 0
+
+    def status(self):
+        label, percent, text = super().status()
+        if self.steps_total and self.step:
+            label = f"{self.step}/{self.steps_total} {label}"
+        return label, percent, text
 
     def observe_cursor(self, sql, cursor, vendor):
         # Attach only to this query's default cursor. Reusing a cursor for
@@ -290,7 +306,7 @@ class DatabaseProgress(MigrationProgress):
             return (f"{verb} {table}".strip() if self.live else label), steps, None, "VM steps", started
         return label, 0, None, "", started
 
-    def observe_postgres(self, pid, stop):
+    def observe_migration(self, pid, stop, lock_file=None):
         # PostgreSQL cannot run a second query on a busy connection. Connect
         # lazily only for slow supported statements. A failed observer retires
         # independently and never holds up migration completion or shutdown.
@@ -298,9 +314,36 @@ class DatabaseProgress(MigrationProgress):
 
         with suppress(Exception), ExitStack() as stack:
             observer = None
-            while not stop.wait(0.5 if self.live else 15):
+            offset = lock_file.tell() if lock_file else None
+            while not stop.wait(0.5 if self.live else 1):
+                if self.migration:
+                    _, done, total, unit, started = self.sample()
+                    elapsed = int(monotonic() - started)
+                    if unit not in ("bytes", "blocks", "VM steps"):
+                        unit = "rows"
+                    counters = f"{elapsed} {done} {total or 0} {unit.replace(' ', '_')}"
+                    plan = f" {self.step}/{self.steps_total} {int(monotonic() - self.plan_started)}" if self.steps_total else ""
+                    sample = f"{counters} {self.migration}{plan}"
+                    if lock_file:
+                        # Keep the owner line intact. Only the kernel lock
+                        # makes this sample visible, including after SIGKILL.
+                        lock_file.seek(offset)
+                        lock_file.write(sample.ljust(160))
+                        lock_file.flush()
+                    elif pid:
+                        if observer is None:
+                            observer = stack.enter_context(_psycopg_connect())
+                            observer.autocommit = True
+                        # PostgreSQL limits application_name to 63 bytes. Fall
+                        # back to the CLI's app.number for long migration names.
+                        info = f"abx:{pid} {sample}"
+                        if len(info.encode()) > 63:
+                            info = f"abx:{pid} {counters} {self.label}{plan}"
+                            if len(info.encode()) > 63:
+                                info = f"abx:{pid} {counters} {self.label}"
+                        observer.execute("SELECT set_config('application_name', %s, false)", (info,))
                 statement = self.statement
-                if not statement:
+                if not pid or not statement:
                     continue
                 sql, started = statement
                 if monotonic() - started < 0.4:
@@ -331,12 +374,14 @@ class DatabaseProgress(MigrationProgress):
             self.estimates = approximate_row_counts(connection)
             with suppress(Exception):
                 raw = connection.connection
+                lock_file = getattr(connection, "_migration_file", None)
                 if connection.vendor == "sqlite":
                     raw.set_progress_handler(self.sqlite_progress, 100_000)
-                elif connection.vendor == "postgresql":
+                if lock_file or connection.vendor == "postgresql":
                     stop = Event()
                     stack.callback(stop.set)
-                    Thread(target=self.observe_postgres, args=(raw.info.backend_pid, stop), daemon=True).start()
+                    pid = None if lock_file else raw.info.backend_pid
+                    Thread(target=self.observe_migration, args=(pid, stop, lock_file), daemon=True).start()
                 stack.enter_context(connection.execute_wrapper(self.sql))
             try:
                 yield
@@ -387,6 +432,22 @@ def migration_progress(label, total=None, unit="", *, database=False, report_int
                     progress.live.stop()
 
 
+def observe_layout(source, version):
+    """Save only versions encountered by an existing scan, never a file list."""
+    progress = current_progress.get()
+    if not progress or not version:
+        return
+    seen = progress.layouts.setdefault(source, set())
+    if version not in seen:
+        from django.core.cache import caches
+
+        seen.add(version)
+        # Status is disposable and must never decide whether to move a file.
+        with suppress(OSError, ValueError):
+            ordered = sorted(seen, key=lambda item: tuple(map(int, item.split("."))))
+            caches["progress"].set(f"layout:{source}", "–".join(dict.fromkeys((ordered[0], ordered[-1]))), timeout=None)
+
+
 def track(iterable, label, total=None, unit="snapshots"):
     with migration_progress(label, total, unit) as progress:
         for item in iterable:
@@ -402,6 +463,9 @@ def migration_rows(rows, total, unit):
         return
     previous = progress.total, progress.unit, progress.done, progress.started
     progress.total, progress.unit, progress.done, progress.started = total, unit, 0, monotonic()
+    # Legacy table copies print durable batch checkpoints unless a live
+    # bar is drawing. Keep those lines in pipes alongside periodic reports.
+    token = current_progress.set(None) if not progress.live else None
     try:
         for row in rows:
             yield row
@@ -410,4 +474,6 @@ def migration_rows(rows, total, unit):
             with suppress(Exception):
                 progress.live.refresh()
     finally:
+        if token is not None:
+            current_progress.reset(token)
         progress.total, progress.unit, progress.done, progress.started = previous

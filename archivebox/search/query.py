@@ -14,7 +14,8 @@ from django.db.models.expressions import RawSQL
 from archivebox.config.common import ArchiveBoxBaseConfig, get_config
 from archivebox.misc.logging import stderr
 from archivebox.misc.util import enforce_types, equivalent_urls
-from archivebox.search.backends import get_available_backends, get_backend, iter_backend_content_ids, search_backend_command_env
+from archivebox.plugins.host import plugin_command_env
+from archivebox.search.backends import get_available_backends, get_backend, iter_backend_content_ids
 from archivebox.search.config import get_search_mode, get_search_mode_backend, get_search_mode_base
 
 MAX_SEARCH_RANK_IDS = 500
@@ -264,16 +265,18 @@ def url_search_q(query: str) -> Q:
     return url_q
 
 
-def snapshot_metadata_search_waves(query: str, *, include_id_matches: bool = False) -> list[Q]:
+def snapshot_metadata_search_waves(query: str, *, include_id_matches: bool = False, public: bool = False) -> list[Q]:
     """Build ordered metadata predicates for Snapshot search."""
     waves = []
     if include_id_matches:
         waves.append(Q(id__istartswith=query) | Q(id__iendswith=query))
 
+    waves.append(Q(title__icontains=query) | url_search_q(query) | Q(timestamp__icontains=query))
+    waves.append(Q(tags__name__icontains=query))
+    if public:
+        return waves
     waves.extend(
         [
-            Q(title__icontains=query) | url_search_q(query) | Q(timestamp__icontains=query),
-            Q(tags__name__icontains=query),
             Q(notes__icontains=query) | Q(crawl__notes__icontains=query) | Q(crawl__label__icontains=query),
             Q(crawl__created_by__username=query),
         ],
@@ -357,7 +360,7 @@ def apply_snapshot_search(
     if search_mode_base == "url":
         return base_queryset.filter(url_search_q(query))
     metadata_filter = Q()
-    for wave in snapshot_metadata_search_waves(query, include_id_matches=include_id_matches):
+    for wave in snapshot_metadata_search_waves(query, include_id_matches=include_id_matches, public=public):
         metadata_filter |= wave
     metadata_queryset = base_queryset.filter(metadata_filter)
 
@@ -461,7 +464,7 @@ def iter_query_search_ids(
         ids = iter_backend_content_ids(
             command,
             query,
-            environ=search_backend_command_env(config=config),
+            environ=plugin_command_env(config=config),
             timeout=limit,
             stop_event=stop_event,
             paginate_words=True,
@@ -514,7 +517,7 @@ def flush_search_index(snapshots: QuerySet, config: ArchiveBoxBaseConfig | dict[
             iter_plugin_command(
                 command,
                 stdin=snapshot_pks,
-                env=search_backend_command_env(config=config),
+                env=plugin_command_env(config=config),
                 cwd=CONSTANTS.DATA_DIR,
                 timeout=max(1, int(config.get("TIMEOUT", 60))) * 4,
             ),

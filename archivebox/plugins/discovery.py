@@ -396,11 +396,20 @@ def get_plugin_apps() -> dict[str, ModuleType]:
     return {name: app for name in get_plugin_catalog() if (app := get_plugin_app(name)) is not None}
 
 
+@lru_cache(maxsize=1)
+def get_rule_plugins():
+    # Index the original fixture IDs once. The editor also uses this mapping
+    # after a rename, when the current name no longer identifies the plugin.
+    return {pk: name for name, app in get_plugin_apps().items() for pk in getattr(app, "RULE_IDS", ())}
+
+
 def get_snapshot_detail_cards(request, snapshot):
     """Collect non-file snapshot cards from installed application plugins."""
     from urllib.parse import urlsplit
 
-    from archivebox.core.routes_util import build_admin_url
+    from django.utils.html import format_html
+
+    from archivebox.core.routes_util import build_admin_url, build_snapshot_url
     from archivebox.plugins.host import ArchiveBoxHost
     from archivebox.plugins.output_groups import OUTPUT_GROUPS
 
@@ -418,13 +427,23 @@ def get_snapshot_detail_cards(request, snapshot):
         group = card.get("output_group", "other")
         if group not in groups:
             raise ValueError(f"{name}: snapshot_detail_card has unknown output group")
+        thumbnail = card.get("thumbnail")
+        if callable(thumbnail):
+            # Defer any saved-file reads until the card scrolls into view.
+            # Keep derived documents on the same isolated origin as result cards.
+            thumbnail = format_html(
+                '<iframe src="{}" title="{}" loading="lazy" fetchpriority="low" sandbox="" '
+                'style="width:100% !important;height:100% !important;transform:none !important;border:0"></iframe>',
+                build_snapshot_url(str(snapshot.pk), f"_card/{name}", request=request),
+                card.get("title") or name,
+            )
         cards.append(
             {
                 "name": name,
                 "title": card.get("title") or name,
                 "output_group": group,
                 "url": build_admin_url(path, request=request),
-                "thumbnail": card.get("thumbnail"),
+                "thumbnail": thumbnail,
             },
         )
     return cards
@@ -604,11 +623,14 @@ def rewrite_plugin_replay_document(
     source_text: str | None = None,
 ) -> tuple[str, int]:
     """Transform a served/exported document without modifying captured bytes."""
+    from archivebox.storage.replay import recorded_replay_files
+
     content_type = content_type.partition(";")[0].strip().lower()
     count = 0
     # The existing slow-request stack sampler reads only this installed name
     # and whether provider resolution has completed, never the hook's inputs.
     _active_plugin = None
+
     matched = tuple(_matching_replay_document_hooks(rel_path, content_type))
     for name, hook in matched:
         _active_plugin = name
@@ -621,6 +643,7 @@ def rewrite_plugin_replay_document(
                 page_url=page_url,
                 replay_url=replay_url,
                 source_text=source_text,
+                recorded_files=recorded_replay_files(snapshot_root),
             )
         finally:
             _active_plugin = None
@@ -674,8 +697,9 @@ def get_plugin_replay_roots(snapshot_root: Path, url: str, *, check_exists: bool
 class _ReplayMetadataHead(HTMLParser):
     """Locate head metadata without parsing a potentially huge saved body."""
 
-    def __init__(self):
+    def __init__(self, *, scriptless: bool):
         super().__init__()
+        self.scriptless = scriptless
         self.offsets = [0]
         self.insertion = 0
         self.removals = []
@@ -687,7 +711,7 @@ class _ReplayMetadataHead(HTMLParser):
             self.insertion = self.offsets[line - 1] + column + len(decl) + 3
 
     def handle_starttag(self, tag, attrs):
-        if self.done:
+        if self.done and not (self.scriptless and tag == "link"):
             return
         line, column = self.getpos()
         start = self.offsets[line - 1] + column
@@ -699,26 +723,51 @@ class _ReplayMetadataHead(HTMLParser):
             # ends the head, so fragments need not scan their saved content.
             self.done = True
         values = dict(reversed(attrs))
-        if (tag == "link" and {"canonical", "original"}.intersection((values.get("rel") or "").lower().split())) or (
-            tag == "meta" and (values.get("name") or "").lower() == "robots"
+        if not self.done and (
+            (tag == "link" and {"canonical", "original"}.intersection((values.get("rel") or "").lower().split()))
+            or (tag == "meta" and (values.get("name") or "").lower() == "robots")
         ):
             self.removals.append((start, end, ""))
+        elif (
+            self.scriptless
+            and tag == "link"
+            and "stylesheet" in (values.get("rel") or "").lower().split()
+            and "crossorigin" in values
+            and (values["crossorigin"] or "").lower() in {"", "anonymous"}
+            and "integrity" not in values
+        ):
+            # A sandboxed document has an opaque origin even for its own saved
+            # CSS. Use normal stylesheet loading under the snapshot's style-src
+            # policy without granting CORS access to the archived files.
+            from abx_plugins.plugins.base.html import Resources
+
+            for attr in Resources.attribute.finditer(self.get_starttag_text()):
+                if attr[1].lower() == "crossorigin":
+                    self.removals.append((start + attr.start(), start + attr.end(), ""))
+                    break
 
     def handle_endtag(self, tag):
         if tag == "head":
             self.done = True
 
 
-def add_replay_document_metadata(document: str, original_url: str) -> str:
+def add_replay_document_metadata(document: str, original_url: str, *, scriptless: bool = False) -> str:
     """Set attribution on a rendered representation, never its saved source."""
     if not original_url:
         return document
-    parsed = _ReplayMetadataHead()
+    parsed = _ReplayMetadataHead(scriptless=scriptless)
+    # Some sites emit stylesheet links beside the components that use them.
+    # Only extend the existing parse through the last candidate, keeping
+    # large pages without those links on the head-only fast path.
+    through = 0
+    if scriptless:
+        for link in re.finditer(r"<link\s[^<>]*\bcrossorigin\b[^<>]*>", document, re.IGNORECASE):
+            through = link.end()
     for offset in range(0, len(document), 4096):
         chunk = document[offset : offset + 4096]
         parsed.offsets.extend(offset + match.end() for match in re.finditer("\n", chunk))
         parsed.feed(chunk)
-        if parsed.done:
+        if parsed.done and offset + len(chunk) >= through:
             break
     url = escape(original_url, quote=True)
     metadata = f'<link rel="canonical" href="{url}"><link rel="original" href="{url}"><meta name="robots" content="noindex, follow">'
@@ -856,7 +905,9 @@ def get_snapshot_list_views() -> dict[str, dict[str, Any]]:
             "icon": mark_safe(icon.read_text().strip()) if icon.is_file() else "",
             "template": folder / "index.html",
         }
-    return dict(sorted(modes.items(), key=lambda pair: (pair[0] not in ("list", "grid"), pair[0] != "list", pair[0])))
+    # Both switchers use the same order, followed by any collection-specific views.
+    order = ("list", "grid", "vidgrid", "articlegrid", "musiclist", "podcastlist", "pdfgrid")
+    return dict(sorted(modes.items(), key=lambda pair: (order.index(pair[0]) if pair[0] in order else len(order), pair[0])))
 
 
 @lru_cache(maxsize=1)

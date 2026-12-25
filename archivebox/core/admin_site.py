@@ -1,6 +1,7 @@
 __package__ = "archivebox.core"
 
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
 
 from admin_data_views.admin import (
     admin_data_index_view as adv_admin_data_index_view,
@@ -17,7 +18,7 @@ from django.contrib.auth import REDIRECT_FIELD_NAME, get_user_model, login as au
 from django.contrib.auth.decorators import login_not_required
 from django.contrib.auth.forms import UserCreationForm
 from django.contrib.auth.views import LoginView
-from django.db import DatabaseError, connection, transaction
+from django.db import connection, transaction
 from django.http import HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import reverse
@@ -29,6 +30,7 @@ from django.views.decorators.cache import never_cache
 from archivebox.config import CONSTANTS, VERSION
 from archivebox.core.context_processors import get_static_cache_key
 from archivebox.core.routes_util import is_allowed_archivebox_redirect_url
+from archivebox.misc.db import sqlite_immediate_transaction_mode
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -38,7 +40,25 @@ if TYPE_CHECKING:
     from django.urls import URLPattern, URLResolver
 
 
+class FirstAdminForm(UserCreationForm):
+    class Meta(UserCreationForm.Meta):
+        fields = ("username", "email")
+        labels = {"email": _("Recovery email (optional)")}
+        help_texts = {
+            "email": _("Required for password reset emails. Without it, contact an admin or use the terminal to reset your password."),
+        }
+
+
 class ArchiveBoxLoginView(LoginView):
+    def get_success_url(self):
+        # Keep replay handoffs intact, but never send a member back into
+        # the staff login loop after following an admin bookmark.
+        target = super().get_success_url()
+        path = urlsplit(target).path
+        if not self.request.user.is_staff and path.startswith("/admin/") and not path.startswith("/admin/core/snapshot/replay-auth/"):
+            return "/public/"
+        return target
+
     def get_redirect_url(self, request: "HttpRequest | None" = None) -> str:
         request = request or self.request
         redirect_to = request.POST.get(
@@ -107,7 +127,7 @@ class ArchiveBoxAdmin(admin.AdminSite):
         if request.method == "GET" and self.has_permission(request):
             return HttpResponseRedirect(reverse("admin:index", current_app=self.name))
 
-        from django.contrib.admin.forms import AdminAuthenticationForm
+        from django.contrib.auth.forms import AuthenticationForm
 
         User = get_user_model()
         first_admin_setup = not User.objects.filter(is_superuser=True).exclude(username="system").exists()
@@ -133,16 +153,24 @@ class ArchiveBoxAdmin(admin.AdminSite):
         index_path = reverse("admin:index", current_app=self.name)
         request.current_app = self.name
         if first_admin_setup:
-            form = UserCreationForm(request.POST or None)
+            # Initial account creation shares the login URL but changes the collection.
+            if request.method == "POST" and getattr(request, "migration_warning", ""):
+                from archivebox.core.middleware import MigrationMiddleware
+
+                return MigrationMiddleware.unavailable(request)
+            form = FirstAdminForm(request.POST or None)
             if request.method == "POST" and form.is_valid():
-                with transaction.atomic():
+                # Hash the password before taking the write lock. SQLite ignores
+                # select_for_update(), so reserve its writer before the recheck
+                # to prevent a concurrent startup write invalidating our read.
+                user = form.save(commit=False)
+                with sqlite_immediate_transaction_mode("default"), transaction.atomic():
                     # Fresh collections contain the system superuser, which also
                     # provides a row lock while the first real admin is created.
                     list(User.objects.select_for_update().filter(is_superuser=True).values_list("pk", flat=True))
                     if User.objects.filter(is_superuser=True).exclude(username="system").exists():
                         form.add_error(None, _("An admin account was already created. Log in instead."))
                     else:
-                        user = form.save(commit=False)
                         user.is_staff = True
                         user.is_superuser = True
                         user.save()
@@ -165,7 +193,7 @@ class ArchiveBoxAdmin(admin.AdminSite):
             "HttpResponse",
             ArchiveBoxLoginView.as_view(
                 extra_context=context,
-                authentication_form=self.login_form or AdminAuthenticationForm,
+                authentication_form=self.login_form or AuthenticationForm,
                 template_name=self.login_template or "admin/login.html",
                 next_page=index_path,
             )(request),
@@ -200,17 +228,8 @@ class ArchiveBoxAdmin(admin.AdminSite):
                 count,
                 title=f"Approximate count from database stats: {count:,}",
             )
-            models_by_table.pop(table, None)
-
-        for table in list(models_by_table):
-            try:
-                with connection.cursor() as cursor:
-                    cursor.execute(f"SELECT COUNT(*) FROM {connection.ops.quote_name(table)}")
-                    count = int(cursor.fetchone()[0])
-            except DatabaseError:
-                continue
-            self._set_model_object_count(models_by_table, table, count)
-            models_by_table.pop(table, None)
+        # A missing planner estimate is normal on fresh collections. Never
+        # synchronously count every un-analyzed table for dashboard badges.
         return response
 
     def get_admin_data_urls(self) -> list["URLResolver | URLPattern"]:

@@ -1,9 +1,22 @@
 __package__ = "archivebox.misc"
 
 from django.core.paginator import Paginator
-from django.db import connections
+from django.db import DatabaseError, connections
 from django.db.models import Exists, F, OrderBy, OuterRef, QuerySet
 from django.utils.functional import cached_property
+
+
+def snapshot_page_count(queryset, *, milliseconds=200):
+    """A slow display total must leave the existing Previous/Next links usable."""
+    from archivebox.misc.db import preview_query_budget, preview_timed_out
+
+    try:
+        with preview_query_budget(queryset.db, milliseconds):
+            return queryset.order_by().values("pk").count()
+    except DatabaseError as error:
+        if not preview_timed_out(error):
+            raise
+        return None
 
 
 class AcceleratedPaginator(Paginator):
@@ -56,6 +69,16 @@ def snapshot_page(queryset, *, base_queryset, start, size, count=None):
     return list(iter_snapshot_page(queryset, base_queryset=base_queryset, start=start, size=size, count=count))
 
 
+def direct_snapshot_page(queryset):
+    """Avoid repeating a related search for every speculative order-index probe."""
+    from archivebox.search.language import sql_predicate_cost
+
+    # Inspect the finished predicate. Folders, viewer defaults and explicit
+    # searches can all contribute parts of the same query. PostgreSQL can
+    # choose a producer scan or walk the order index in a single LIMIT.
+    return connections[queryset.db].vendor == "postgresql" and any(sql_predicate_cost(queryset.query.where)[:2])
+
+
 def has_correlated_lookup(expression):
     # Only per-row subqueries pay the cost of visiting every related record
     # before a sort. Independent IN queries can seek their own sparse matches.
@@ -84,6 +107,11 @@ def iter_snapshot_page(queryset, *, base_queryset, start, size, count=None, chun
     # needs no speculative scan of unrelated rows. This is bounded by the same
     # maximum 1,000 * 8 candidates as the order-index probe below.
     if queryset._result_cache is not None:
+        yield from queryset[start : start + size]
+        return
+    if direct_snapshot_page(queryset):
+        # A page is already bounded. Don't open a server-side cursor and
+        # pay a PostgreSQL round trip per row when streaming one ID at a time.
         yield from queryset[start : start + size]
         return
     if count is not None and count <= 8000:

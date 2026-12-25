@@ -83,6 +83,7 @@ def test_migration_progress_in_terminal(archive_07):
             assert "\x1b[2K" in text and label in text, text
             assert text.count("\x1b[?25l") == text.count("\x1b[?25h") > 0
             if args == ["init"]:
+                assert re.search(r"\d+/\d+ core\.0027", text), text
                 count = len(original_data["archiveresults"])
                 assert f"{count}/{count} ArchiveResults" in text, text
                 # 0042 uses a plain grouped QuerySet.iterator(). It reads
@@ -580,12 +581,25 @@ def test_update_saves_migrated_snapshots_without_foreign_key_errors(archive_07):
 
     result = run_archivebox_migration_cmd(work_dir, ["init"], timeout=45)
     assert result.returncode == 0, f"Init failed: {result.stderr}"
+    assert "Database schema is current" in result.stdout and "archivebox update --migrate-only" in result.stdout
+
+    # A DB-only restore on a new node has no capture directories yet.
+    # Advancing fs_version would hide missing data from the next migration.
+    with sqlite3.connect(_db_path) as db:
+        historical = db.execute("SELECT id, fs_version FROM core_snapshot WHERE downloaded_at IS NOT NULL ORDER BY id").fetchall()
+        assert historical
 
     result = run_archivebox_migration_cmd(work_dir, ["update", "--migrate-only"], timeout=60)
     output = result.stdout + result.stderr
     assert result.returncode == 0, f"Update failed after migration: {result.stderr}"
     assert "FOREIGN KEY constraint failed" not in output
     assert "Skipping snapshot" not in output
+    assert "Queued 0 stale" not in output and "Sealed crawls:" not in output
+    assert "Deferred" in output and "archivebox update --migrate-only" in output
+    assert "\x1b[" not in output
+    with sqlite3.connect(_db_path) as db:
+        assert db.execute("SELECT id, fs_version FROM core_snapshot WHERE downloaded_at IS NOT NULL ORDER BY id").fetchall() == historical
+    assert not list((work_dir / "archive").rglob("index.jsonl"))
 
 
 def test_migrated_snapshots_with_timezone_offsets_load_over_http(archive_07, free_tcp_port):

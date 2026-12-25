@@ -15,11 +15,11 @@ from weakref import WeakValueDictionary
 from asgiref.sync import sync_to_async
 from django.utils import timezone
 
-from abx_dl.events import ArchiveResultEvent, ProcessCompletedEvent, ProcessStartedEvent
+from abx_dl.events import ArchiveResultEvent, ProcessCompletedEvent, ProcessEvent, ProcessStartedEvent, SnapshotCleanupEvent, SnapshotEvent
 from abx_dl.output_files import OutputManifest
 from abx_dl.services.base import BaseService
 
-from .process_service import parse_event_datetime
+from .process_service import parse_event_datetime, save_hook_event
 
 if TYPE_CHECKING:
     from archivebox.core.models import Snapshot
@@ -130,15 +130,11 @@ def _with_hook_result(snapshots, plugin, hook_name):
 def _save_archiveresult_event_to_db(
     event: ArchiveResultEvent,
     process_started: ProcessStartedEvent | ProcessCompletedEvent | None,
+    retries=None,
 ) -> Snapshot | None:
     """Project one ArchiveResultEvent with a single thread-sensitive ORM hop.
 
-    Django's async ORM still delegates each query to sync Django work. The hot
-    search/index maintenance path was paying that handoff separately for
-    Snapshot lookup, Process lookup, ArchiveResult lookup, and update.
-    Keep the public ArchiveResultEvent path intact, but run the DB
-    projection as one short synchronous block so SQLite sees the same indexed
-    reads/writes without per-query asyncio/threadpool churn. Return the loaded
+    Avoid a separate thread-sensitive handoff per query. Return the loaded
     snapshot for subsequent output reads outside the shared DB executor.
     """
     from django.db.models import F, Subquery
@@ -244,6 +240,18 @@ def _save_archiveresult_event_to_db(
 
     with _perf_span("archivebox.ArchiveResultService.on_ArchiveResultEvent.result_get_or_create"):
         result = getattr(snapshot, "hook_result", None)
+        # Preserve Chrome's single retry across process and runner restarts.
+        # The same failure can arrive twice (stdout and exit reconciliation).
+        # The first stored deadline also identifies the subsequent attempt.
+        hint = (event.output_json or {}).get("retry_at")
+        if event.status == "failed" and isinstance(hint, str):
+            deadline = parse_event_datetime(hint)
+            if deadline and timezone.is_aware(deadline):
+                defaults["retry_at"] = deadline
+                if retries is not None and not (result and result.retry_at):
+                    retries[str(event.snapshot_id)] = deadline
+        elif result and result.retry_at:
+            defaults["retry_at"] = None
         subscribed = snapshot.hook_subscribed
         if result is None:
             result, _created = ArchiveResult.create_by_hook(
@@ -353,23 +361,87 @@ def mark_archiveresult_started(event: ProcessStartedEvent, *, snapshot_id: str, 
     result.save(update_fields=["status", "start_ts", "end_ts", "process_id", "modified_at"], hook_subscribed=subscribed)
 
 
+def _save_filtered_results(events: list[ArchiveResultEvent]) -> None:
+    from django.db.models import Exists, F
+    from archivebox.api.webhook_events import hook_subscriptions
+    from archivebox.config.common import resolve_delete_after_config_value
+    from archivebox.core.models import ArchiveResult, Snapshot
+
+    # URL filters are consecutive, empty results from one snapshot attempt.
+    # Updates must retain the old row's identity and detach its prior Process.
+    # Subscribers need each model save, including intermediate folder changes.
+    previous = ArchiveResult.objects.filter(snapshot_id=events[0].snapshot_id, hook_name__in=[e.hook_name for e in events])
+    snapshot = (
+        Snapshot.objects.filter(pk=events[0].snapshot_id)
+        .only("config")
+        .annotate(prior=Exists(previous), subscribed=Exists(hook_subscriptions(ArchiveResult)), retention=F("crawl__config__DELETE_AFTER"))
+        .first()
+    )
+    if snapshot is None:
+        return
+    if snapshot.prior or snapshot.subscribed:
+        for event in events:
+            _save_archiveresult_event_to_db(event, None)
+        return
+
+    retention = resolve_delete_after_config_value(snapshot.config, {"DELETE_AFTER": snapshot.retention})
+    rows = []
+    for event in events:
+        timestamp = parse_event_datetime(event.start_ts)
+        row = ArchiveResult(
+            snapshot=snapshot,
+            plugin=event.plugin,
+            hook_name=event.hook_name,
+            status=event.status,
+            output_str=event.output_str,
+            start_ts=timestamp,
+            end_ts=timestamp,
+        )
+        row.set_delete_at_from_config(retention)
+        rows.append(row)
+    ArchiveResult.objects.bulk_create(rows)
+
+
 class ArchiveResultService(BaseService):
     """Project abx-dl ArchiveResult facts into Django models."""
 
-    LISTENS_TO = [ArchiveResultEvent]
+    LISTENS_TO = [ArchiveResultEvent, ProcessEvent, SnapshotCleanupEvent]
     EMITS = []
 
-    def __init__(self, bus):
+    def __init__(self, bus, *, retries=None):
+        self.retries = retries
         # A crawl can project hundreds of thousands of hook results. Completed
         # keys must not retain one lock forever; holders and waiters keep their
         # local strong reference until projection ends, preserving serialization.
         self.previews = {}
+        self._filtered: dict[str, list[ArchiveResultEvent]] = {}
         self._save_locks: WeakValueDictionary[tuple[str, str, str], asyncio.Lock] = WeakValueDictionary()
         super().__init__(bus)
         self.bus.on(ArchiveResultEvent, self.on_ArchiveResultEvent__save_to_db)
+        self.bus.on(ProcessEvent, self.flush_filtered)
+        self.bus.on(SnapshotCleanupEvent, self.flush_filtered)
+
+    async def flush_filtered(self, event: ProcessEvent | SnapshotCleanupEvent) -> None:
+        # Both boundaries are direct children of the owning SnapshotEvent.
+        # An unrelated tab or late background writer cannot drain its batch.
+        if not event.event_parent_id or not (events := self._filtered.pop(event.event_parent_id, None)):
+            return
+        write = asyncio.create_task(sync_to_async(_save_filtered_results)(events))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await write
+            raise
 
     @_perf_trace("archivebox.ArchiveResultService.on_ArchiveResultEvent__save_to_db")
     async def on_ArchiveResultEvent__save_to_db(self, event: ArchiveResultEvent) -> None:
+        # Only abx-dl's declarative URL filter reports directly to SnapshotEvent.
+        # A real hook returning noresults still owns a Process and live outputs.
+        if event.status == "noresults" and event.start_ts and event.start_ts == event.end_ts and event.event_parent_id:
+            parent = self.bus.event_history.get(event.event_parent_id)
+            if isinstance(parent, SnapshotEvent) and parent.snapshot_id == event.snapshot_id:
+                self._filtered.setdefault(event.event_parent_id, []).append(event)
+                return
         with _perf_span("archivebox.ArchiveResultService.on_ArchiveResultEvent.find_process_started"):
             process_started = await self.bus.find(
                 ProcessStartedEvent,
@@ -394,7 +466,9 @@ class ArchiveResultService(BaseService):
             # Django write. Finish this hook's reported outcome under its lock
             # before propagating cancellation, or snapshot cleanup will see
             # STARTED and mark a completed capture as failed.
-            write = asyncio.create_task(sync_to_async(_save_archiveresult_event_to_db, thread_sensitive=True)(event, process_started))
+            write = asyncio.create_task(
+                save_hook_event(_save_archiveresult_event_to_db, event, process_started, self.retries),
+            )
             try:
                 snapshot = await asyncio.shield(write)
             except asyncio.CancelledError:
@@ -413,6 +487,6 @@ class ArchiveResultService(BaseService):
             if has_urls:
                 from .snapshot_service import aproject_discovered_snapshots
 
-                # Keep discovery at the same durable result boundary: later
-                # parsers can still enrich URLs discovered by earlier hooks.
-                await aproject_discovered_snapshots(str(snapshot.id))
+                # Only this producer finished. Cleanup reconciles all final
+                # manifests after background writers have stopped.
+                await aproject_discovered_snapshots(str(snapshot.id), plugin=event.plugin)

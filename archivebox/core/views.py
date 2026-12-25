@@ -40,7 +40,7 @@ from django.utils.safestring import mark_safe
 from django.utils import timezone
 from django.views import View
 from django.views.decorators.cache import never_cache
-from django.views.decorators.csrf import csrf_exempt, csrf_protect
+from django.views.decorators.csrf import csrf_protect
 from django.views.csrf import csrf_failure as django_csrf_failure
 from django.views.generic import FormView
 from django.views.generic.list import ListView
@@ -66,17 +66,17 @@ from archivebox.config.common import (
 )
 from archivebox.config.configset import RUNTIME_REPORTING_CONFIG_KEYS
 from archivebox.core.admin_timing import timed_admin_view
-from archivebox.core.forms import AddLinkForm
+from archivebox.core.forms import AddLinkForm, SavePageNowForm
 from archivebox.core.models import ArchiveResult, Folder, Snapshot, SnapshotTag
 from archivebox.memento.views import add_memento_headers, timegate_response, timemap_response
 from archivebox.core.permissions import (
     PERMISSIONS_PUBLIC,
     PERMISSIONS_UNLISTED,
     can_view_snapshot,
-    direct_snapshots_queryset,
     discoverable_snapshots_queryset,
     is_admin_user,
-    public_snapshots_queryset,
+    can_read_private_snapshot,
+    can_add_crawl,
 )
 from archivebox.core.routes_util import (
     build_admin_url,
@@ -95,7 +95,7 @@ from archivebox.core.routes_util import (
 )
 from archivebox.core.replay_timing import mark_replay_phase, measure_replay_io, measure_replay_phase
 from archivebox.crawls.models import Crawl
-from archivebox.misc.paginators import AcceleratedPaginator, snapshot_page
+from archivebox.misc.paginators import AcceleratedPaginator, snapshot_page, snapshot_page_count
 from archivebox.misc.serve_static import (
     FAVICON_CACHE_CONTROL,
     _resolve_archive_path,
@@ -108,6 +108,7 @@ from archivebox.misc.util import (
     base_url,
     equivalent_urls,
     filter_queryset_by_uuid_substring,
+    is_public_target,
     sanitize_html_text,
     uri_to_iri,
     validate_url,
@@ -243,7 +244,7 @@ def _clean_replay_next(path: str | None) -> str:
     return path
 
 
-def _replay_payload_is_valid(payload: dict, snapshot: Snapshot) -> bool:
+def _replay_payload_is_valid(request, payload: dict, snapshot: Snapshot) -> bool:
     """A replay cookie is not its own auth source; it must point at a live admin session.
 
     Replayed pages can execute hostile JS, so admin cookies stay host-only on admin.*.
@@ -251,7 +252,7 @@ def _replay_payload_is_valid(payload: dict, snapshot: Snapshot) -> bool:
     That row contains no Django login fields, so its key cannot authenticate to
     admin. The original admin session key and auth hash never leave the server.
     Every request checks that both sessions are unexpired and the original admin
-    session still belongs to an active staff user.
+    session still authorizes this snapshot.
     Logout, session expiry, user deletion/deactivation, or password auth-hash rotation all
     make the replay cookie inert without needing admin.* to delete a cookie on snap-*.
     """
@@ -271,11 +272,15 @@ def _replay_payload_is_valid(payload: dict, snapshot: Snapshot) -> bool:
         user = get_user_model().objects.get(pk=user_id)
     except (Session.DoesNotExist, get_user_model().DoesNotExist, KeyError, TypeError, ValueError):
         return False
+    # A replay host has no Django user cookie. Carry the cache decision,
+    # never the admin identity, across the replay authorization boundary.
+    if not user.is_superuser:
+        request.archivebox_revalidate_replay = True
     return (
         str(replay.get("user_id")) == user_id
         and str(replay.get("auth_hash") or "") == auth_hash
         and user.is_active
-        and user.is_staff
+        and can_read_private_snapshot(user, snapshot)
         and auth_hash == user.get_session_auth_hash()
     )
 
@@ -288,7 +293,7 @@ def _has_replay_cookie(request: HttpRequest, snapshot: Snapshot) -> bool:
         payload = signing.loads(value, salt=REPLAY_AUTH_SALT, max_age=settings.SESSION_COOKIE_AGE)
     except signing.BadSignature:
         return False
-    return isinstance(payload, dict) and _replay_payload_is_valid(payload, snapshot)
+    return isinstance(payload, dict) and _replay_payload_is_valid(request, payload, snapshot)
 
 
 def _private_snapshot_auth_redirect(request: HttpRequest, snapshot: Snapshot, path: str = "", *, preserve_query: bool = True):
@@ -308,7 +313,7 @@ def _replay_auth_response(request: HttpRequest, snapshot: Snapshot):
     except signing.BadSignature:
         return _private_snapshot_auth_redirect(request, snapshot, "index.html", preserve_query=False)
 
-    if not isinstance(payload, dict) or not _replay_payload_is_valid(payload, snapshot):
+    if not isinstance(payload, dict) or not _replay_payload_is_valid(request, payload, snapshot):
         return _private_snapshot_auth_redirect(request, snapshot, "index.html", preserve_query=False)
 
     cookie_value = signing.dumps(payload, salt=REPLAY_AUTH_SALT)
@@ -325,7 +330,7 @@ def _replay_auth_response(request: HttpRequest, snapshot: Snapshot):
 
 
 class SnapshotReplayAuthView(View):
-    """Admin-only handoff that lets a snap host mint its own replay cookie.
+    """Session handoff that lets a snap host mint its own replay cookie.
 
     admin.* cannot set a host-only cookie for snap-* (browsers forbid that), and
     widening the real Django session cookie to *.archivebox.localhost would let XSS
@@ -334,11 +339,11 @@ class SnapshotReplayAuthView(View):
     """
 
     def get(self, request: HttpRequest):
-        if not is_admin_user(request):
+        if not request.user.is_authenticated:
             return redirect(f"{build_admin_url('/admin/login/', request=request)}?next={quote(request.get_full_path(), safe='')}")
 
         snapshot = _find_snapshot_by_ref(str(request.GET.get("snapshot") or ""), request=request)
-        if not snapshot:
+        if not snapshot or not can_read_private_snapshot(request.user, snapshot):
             raise Http404
 
         requested_domain = request.GET.get("original_domain")
@@ -385,6 +390,8 @@ class SnapshotReplayAuthView(View):
 class HomepageView(View):
     def get(self, request):
         request_config = get_request_config(request)
+        if request.user.is_authenticated and not request.user.is_staff and request_config.CONTROL_PLANE_ENABLED:
+            return redirect("public-index")
         if not request_config.BASE_URL:
             return _admin_login_redirect_or_forbidden(request)
 
@@ -471,7 +478,7 @@ class SnapshotView(View):
         except ValueError:
             # Incomplete IDs discover captures; they are not unlisted links.
             return discoverable_snapshots_queryset(request, snapshots)
-        return direct_snapshots_queryset(request, snapshots)
+        return discoverable_snapshots_queryset(request, snapshots, direct=True)
 
     @staticmethod
     def render_live_index(request, snapshot):
@@ -499,11 +506,15 @@ class SnapshotView(View):
             return response
         request.archivebox_cache_policy = "public" if snapshot.permissions == PERMISSIONS_PUBLIC else "private"
         with measure_replay_phase(request, "render"):
-            response = render(
-                template_name="core/snapshot.html",
-                request=request,
-                context=snapshot.get_html_details_context(request=request),
-            )
+            context = snapshot.get_html_details_context(request=request)
+            if is_admin_user(request):
+                from archivebox.core.admin_site import archivebox_admin
+
+                # Only the admin knows whether this user may change this row.
+                # Keep personalized controls out of shared replay caches.
+                request.archivebox_cache_policy = "private"
+                context["can_edit_snapshot"] = archivebox_admin.get_model_admin(Snapshot).has_change_permission(request, snapshot)
+            response = render(request, "core/snapshot.html", context)
         return add_memento_headers(request, snapshot, response)
 
     def get(self, request, path):
@@ -531,7 +542,7 @@ class SnapshotView(View):
                     canonical_base = snapshot.url_path
                     if canonical_base != snapshot.legacy_archive_path:
                         target_path = (
-                            build_snapshot_detail_url(snapshot.archive_path_from_db, request=request)
+                            build_snapshot_detail_url(snapshot, request=request)
                             if not archivefile or archivefile == "index.html"
                             else build_snapshot_url(str(snapshot.id), archivefile, request=request)
                         )
@@ -591,7 +602,7 @@ class SnapshotView(View):
                     format_html(
                         '{} <a href="{}"><b><code>{}</code></b></a> {} <b>{}</b>',
                         snap.bookmarked_at.strftime("%Y-%m-%d %H:%M:%S"),
-                        build_snapshot_detail_url(snap.archive_path_from_db, request=request),
+                        build_snapshot_detail_url(snap, request=request),
                         snap.timestamp,
                         snap.url,
                         snap.title_stripped[:64] or "",
@@ -637,7 +648,7 @@ class SnapshotView(View):
                         </center>
                         </body></html>
                         """,
-                        build_snapshot_detail_url(snapshot.archive_path_from_db, request=request),
+                        build_snapshot_detail_url(snapshot, request=request),
                         snapshot.timestamp,
                         snapshot.url,
                         snapshot.url,
@@ -651,7 +662,7 @@ class SnapshotView(View):
                         str(snapshot.bookmarked_at).split(".")[0],
                         snapshot.timestamp,
                         build_snapshot_files_url(str(snapshot.id), request=request),
-                        build_snapshot_detail_url(snapshot.archive_path_from_db, request=request),
+                        build_snapshot_detail_url(snapshot, request=request),
                         snapshot.pk,
                         snapshot.id,
                     ),
@@ -711,7 +722,7 @@ class SnapshotView(View):
                     '{} <code style="font-size: 0.8em">{}</code> <a href="{}"><b><code>{}</code></b></a> {} <b>{}</b>',
                     snap.bookmarked_at.strftime("%Y-%m-%d %H:%M:%S"),
                     str(snap.id)[:8],
-                    build_snapshot_detail_url(snap.archive_path_from_db, request=request),
+                    build_snapshot_detail_url(snap, request=request),
                     snap.timestamp,
                     snap.url,
                     snap.title_stripped[:64] or "",
@@ -732,7 +743,7 @@ class SnapshotView(View):
                 status=404,
             )
 
-        target_path = build_snapshot_detail_url(snapshot.archive_path_from_db, request=request)
+        target_path = build_snapshot_detail_url(snapshot, request=request)
         query = request.META.get("QUERY_STRING")
         if query:
             target_path = f"{target_path}?{query}"
@@ -959,8 +970,12 @@ def _resolve_archiveresult_relpath(
             _replay_primary_files=_LinkManifest("output_files", "plugin", "output_str", requested_paths=(plugin_relpath, rel_path)),
         )
     results = list(
-        results_query.only("plugin", "output_str", *(() if project_manifest else ("output_files",))),
+        results_query.only("plugin", "output_str", "modified_at", *(() if project_manifest else ("output_files",))),
     )
+    if len(results) > 1:
+        # A later publication can replace the same path. Break ties by UUID
+        # without asking the database to sort potentially large manifests.
+        results.sort(key=operator.attrgetter("modified_at", "pk"), reverse=True)
     if not results or (alternatives and not any(result.output_files for result in results)):
         from archivebox.plugins.discovery import get_plugin_default_output_path
 
@@ -1032,8 +1047,19 @@ def _plugin_full_preview_response(
     result: ArchiveResult | None,
 ) -> HttpResponse | None:
     """Render an explicit plugin full template as a trusted preview wrapper."""
+    from archivebox.search.language import FILETYPE_EXTENSIONS
+
     path_parts = Path(rel_path).parts
     plugin = get_plugin_name(result.plugin) if result else (path_parts[0] if len(path_parts) > 1 else "")
+    # A playlist link can select any saved track, even one from another extractor.
+    media_preview = request.GET.get("preview") == "ytdlp"
+    if media_preview and Path(rel_path).suffix.lower() not in CONSTANTS.VIDEO_FILE_EXTS | FILETYPE_EXTENSIONS["audio"]:
+        # The grid also includes extensionless responses identified by their saved MIME type.
+        files = result.output_file_map() if result else {}
+        info = files.get(rel_path) or files.get(rel_path.removeprefix(f"{plugin}/"), {})
+        media_preview = str(info.get("mimetype")).lower().startswith(("video/", "audio/"))
+    if media_preview:
+        plugin = "ytdlp"
     if not plugin:
         return None
 
@@ -1048,7 +1074,7 @@ def _plugin_full_preview_response(
 
     # A full viewer owns the main document and its alternate formats (for
     # example content.md/content.txt), not every file in an exported folder.
-    if result and (main_output := result.embed_path()):
+    if result and not media_preview and (main_output := result.embed_path()):
         from archivebox.plugins.discovery import get_screenshot_filenames
 
         # A legacy viewport link still opens the whole capture. The raw
@@ -1080,7 +1106,8 @@ def _plugin_full_preview_response(
     raw_query = request.GET.copy()
     raw_query.pop("preview", None)
     raw_query.pop("titlebar", None)
-    output_url = request.path
+    # Match encodeURIComponent on playlist paths, including literal ? and # in filenames.
+    output_url = quote(request.path, safe="/!~*'()") if media_preview else request.path
     # A full viewer opened through an old PNG bookmark needs the resolved
     # image URL, including the snapshot prefix on single-host installations.
     if plugin == "screenshot" and output_url.endswith("/screenshot.png") and Path(rel_path).name in {"screenshot.jpg", "screenshot-1.png"}:
@@ -1095,8 +1122,9 @@ def _plugin_full_preview_response(
             snapshot,
             rel_path,
             result,
+            plugin=plugin,
             output_url=output_url,
-            snapshot_details_url=build_snapshot_detail_url(snapshot.archive_path_from_db, request=request),
+            snapshot_details_url=build_snapshot_detail_url(snapshot, request=request),
             context={"request": request},
         )
     if request.GET.get("titlebar") == "0":
@@ -1164,35 +1192,27 @@ def _plugin_card_document_response(request: HttpRequest, snapshot: Snapshot, res
     The parent web page receives only the one-bit login hint; delete buttons
     navigate to admin.* for a real authenticated confirmation.
     """
+    from archivebox.core.templatetags.core_tags import CARD_OVERFLOW_STYLE
+    from django.template.loader import render_to_string
+
     try:
         result_pk = UUID(result_id)
     except (TypeError, ValueError):
-        raise Http404 from None
-    # A unique lookup doesn't need the reverse manager's default ordering.
-    # Reuse the authorized parent when the template traverses result.snapshot.
-    try:
-        result = ArchiveResult.objects.get(pk=result_pk, snapshot_id=snapshot.pk)
-    except ArchiveResult.DoesNotExist:
-        raise Http404 from None
-    result.snapshot = snapshot
-    # Both embed_path and the media list only need saved paths, sizes and
-    # root_relative. Avoid reconstructing every OutputFile and recomputing
-    # MIME totals for a manifest already in the current mapping format.
-    files = result.output_files
-    if isinstance(files, dict) and all(isinstance(info, dict) for info in files.values()):
-        result._render_output_file_map = dict(sorted(files.items()))
+        from archivebox.plugins.discovery import get_plugin_apps
+        from archivebox.plugins.host import ArchiveBoxHost
+
+        # Derived cards have no ArchiveResult. Resolve only an installed app
+        # and let it authorize the same card for this snapshot on every load.
+        render = getattr(get_plugin_apps().get(result_id), "snapshot_detail_card", None)
+        if not callable(render) or not request.archivebox_config.CONTROL_PLANE_ENABLED:
+            raise Http404 from None
+        host = ArchiveBoxHost(detail_request=request, detail_snapshot=snapshot)
+        card = render(host, request, snapshot_id=str(snapshot.pk))
+        if not card or not callable(card.get("thumbnail")):
+            raise Http404 from None
+        fragment = card["thumbnail"]()
     else:
-        result._render_output_file_map = result.output_file_map()
-
-    # There is exactly one plugin card template. The stack cover and expanded
-    # tray point at this same document; only their containing card width differs.
-    from archivebox.core.templatetags.core_tags import CARD_OVERFLOW_STYLE, render_plugin_card_document
-    from django.template.loader import render_to_string
-
-    fragment = render_plugin_card_document(
-        template.Context({"request": request, "CONFIG": get_request_config(request, resolve_plugins=False)}),
-        result,
-    )
+        fragment = _archive_result_card(request, snapshot, result_pk)
     if str(fragment).lstrip().lower().startswith("<!doctype html"):
         card_html = str(fragment)
     else:
@@ -1228,6 +1248,31 @@ def _plugin_card_document_response(request: HttpRequest, snapshot: Snapshot, res
     return response
 
 
+def _archive_result_card(request, snapshot, result_pk):
+    from archivebox.core.templatetags.core_tags import render_plugin_card_document
+
+    # A unique lookup doesn't need the reverse manager's default ordering.
+    # Reuse the authorized parent when the template traverses result.snapshot.
+    try:
+        result = ArchiveResult.objects.get(pk=result_pk, snapshot_id=snapshot.pk)
+    except ArchiveResult.DoesNotExist:
+        raise Http404 from None
+    result.snapshot = snapshot
+    # Both embed_path and the media list only need saved paths, sizes and
+    # root_relative. Avoid reconstructing every OutputFile and recomputing
+    # MIME totals for a manifest already in the current mapping format.
+    files = result.output_files
+    if isinstance(files, dict) and all(isinstance(info, dict) for info in files.values()):
+        result._render_output_file_map = dict(sorted(files.items()))
+    else:
+        result._render_output_file_map = result.output_file_map()
+
+    return render_plugin_card_document(
+        template.Context({"request": request, "CONFIG": get_request_config(request, resolve_plugins=False)}),
+        result,
+    )
+
+
 def _has_original_domain_replay_cookie(request: HttpRequest, domain: str) -> bool:
     """A host-only replay grant may cover saved pages from one original host."""
     for name, value in request.COOKIES.items():
@@ -1240,7 +1285,7 @@ def _has_original_domain_replay_cookie(request: HttpRequest, domain: str) -> boo
         if not isinstance(payload, dict) or payload.get("original_domain") != domain:
             continue
         snapshot = _find_snapshot_by_ref(str(payload.get("snapshot_id") or ""), request=request)
-        if snapshot and urlsplit(snapshot.url).hostname == domain and _replay_payload_is_valid(payload, snapshot):
+        if snapshot and urlsplit(snapshot.url).hostname == domain and _replay_payload_is_valid(request, payload, snapshot):
             return True
     return False
 
@@ -1447,7 +1492,7 @@ def _build_snapshot_replay_response(request: HttpRequest, snapshot: Snapshot, pa
             # snap-* is for isolated saved outputs and plugin frames. Keep the
             # private replay-cookie path below: its grant is host-only and must
             # never be mistaken for an admin session on web.*.
-            target = build_snapshot_detail_url(snapshot.archive_path_from_db, request=request, config=request_config)
+            target = build_snapshot_detail_url(snapshot, request=request, config=request_config)
             if request.META.get("QUERY_STRING"):
                 target = f"{target}?{request.META['QUERY_STRING']}"
             return add_memento_headers(request, snapshot, redirect(target))
@@ -1476,13 +1521,21 @@ def _build_snapshot_replay_response(request: HttpRequest, snapshot: Snapshot, pa
         # The completed hashes result is the seal marker. Its DB revision avoids
         # stat/read of hashes.json on every replay asset and WACZ range request.
         hashes_result = (
-            snapshot.archiveresult_set.filter(plugin="hashes", status="succeeded").values("id", "modified_at", "output_files").first()
+            snapshot.archiveresult_set.filter(plugin="hashes", status="succeeded")
+            .order_by("-modified_at", "-pk")
+            .values("id", "modified_at", "output_files")
+            .first()
         )
     hashes_files = hashes_result["output_files"] if hashes_result else None
     has_hashes = isinstance(hashes_files, dict) and any(
         isinstance(hashes_files.get(path), dict) for path in ("hashes.json", "hashes/hashes.json")
     )
-    request.archivebox_output_revision = f"{hashes_result['id'].hex}-{hashes_result['modified_at'].isoformat()}" if has_hashes else ""
+    revision = f"{hashes_result['id'].hex}-{hashes_result['modified_at'].isoformat()}" if has_hashes else ""
+    if revision and archive_result and archive_result.modified_at > hashes_result["modified_at"]:
+        # A hook can republish this asset after hashing. Invalidate its ETag
+        # without expiring unrelated files or reading their bytes on replay.
+        revision += f"-{archive_result.pk.hex}-{archive_result.modified_at.isoformat()}"
+    request.archivebox_output_revision = revision
 
     plugin_preview = _plugin_full_preview_response(request, snapshot, rel_path, archive_result) if plugin_preview_requested else None
     # All replay pages identify their source; only the primary representation is a Memento.
@@ -1726,7 +1779,7 @@ def _serve_original_domain_replay(request: HttpRequest, domain: str, path: str =
         if snapshots:
             return SnapshotView.render_live_index(request, snapshots[0])
 
-    if request_config.PUBLIC_ADD_VIEW or request.user.is_authenticated:
+    if request_config.PUBLIC_ADD_VIEW or can_add_crawl(request):
         target_url = _original_request_url(domain, path, request.META.get("QUERY_STRING", ""))
         return redirect(build_web_url(f"/web/{quote(target_url, safe=':/')}"))
 
@@ -1896,59 +1949,24 @@ class PublicIndexView(ListView):
             .only(*self._base_public_snapshot_fields()),
         )
 
-    def _rank_public_page(self, paginator, page, objects, paginated):
-        if hasattr(self, "public_rank_scope"):
-            ids = ranked_page_ids(
-                self.public_rank_scope,
-                self.public_search_state["ids"],
-                start=(page.number - 1) * paginator.per_page,
-                size=paginator.per_page,
-            )
-            by_id = self.public_rank_scope.in_bulk(ids)
-            page.object_list = objects = [by_id[pk] for pk in ids if pk in by_id]
-        return paginator, page, objects, paginated
-
     def paginate_queryset(self, queryset, page_size):
         query = self.request.GET.get("q", default="").strip()
+        page_number = self.kwargs.get(self.page_kwarg) or self.request.GET.get(self.page_kwarg) or 1
+        state = self.__dict__.get("public_search_state")
         if query:
-            state = self.__dict__.get("public_search_state")
             mode = get_search_mode(self.request.GET.get("search_mode") or "query", config=self.request.archivebox_config)
             direct = mode == "url" or self.public_search_uses_sql
-            requested = self.kwargs.get(self.page_kwarg) or self.request.GET.get(self.page_kwarg) or "1"
-            if (sql_page := getattr(self.request, "_archivebox_sql_page", None)) is not None and not self.selected_folder:
-                ids, total = sql_page
-                paginator = self.get_paginator(range(total), page_size)
-                page = paginator.page(1)
-                rows = {obj.pk.hex: obj for obj in queryset.filter(pk__in=ids[:page_size]).order_by()}
-                page.object_list = [rows[pk] for pk in ids[:page_size] if pk in rows]
-                return paginator, page, page.object_list, page.has_other_pages()
-            if self.search_fragment == "preview" and str(requested) == "1" and hasattr(self, "public_rank_scope"):
-                # A first paint needs one visible row and one lookahead. The
-                # full refresh reconciles totals and paging. COUNT or in_bulk
-                # of a whole page here makes latency grow with the result set.
-                ids = ranked_page_ids(self.public_rank_scope, state["ids"], start=0, size=2)
-                paginator = self.get_paginator(range(len(ids)), page_size)
-                page = paginator.page(1)
-                rows = self.public_rank_scope.filter(pk__in=ids).in_bulk()
-                page.object_list = [rows[pk] for pk in ids if pk in rows]
-                return paginator, page, page.object_list, False
             if not direct and (state is None or not state.get("done")):
-                # An expired/in-flight search has not established its page count.
-                # Render a provisional first page without changing the requested
-                # URL; the stream settles that original page when complete.
-                if str(requested).isdigit() and int(requested) > 1:
-                    paginator = self.get_paginator(queryset, page_size, allow_empty_first_page=True)
-                    page = paginator.page(1)
-                    return self._rank_public_page(paginator, page, page.object_list, page.has_other_pages())
-            if not direct or requested == "last":
-                pagination = super().paginate_queryset(queryset, page_size)
-                if direct:
-                    self.public_snapshot_count = pagination[0].count
-                return self._rank_public_page(*pagination)
-
-        page_kwarg = self.kwargs.get(self.page_kwarg)
-        page_query = self.request.GET.get(self.page_kwarg)
-        page_number = page_kwarg or page_query or 1
+                # An in-flight search cannot validate a later page. Keep the
+                # bookmarked URL until the final fragment restores its offset.
+                if str(page_number).isdigit() and int(page_number) > 1:
+                    page_number = 1
+            if page_number == "last":
+                # Only this explicit request needs the total before slicing.
+                total = snapshot_page_count(queryset)
+                if total is None:
+                    raise InvalidPage("Last page unavailable")
+                page_number = max(1, (total + page_size - 1) // page_size)
 
         try:
             page_number = int(page_number)
@@ -1957,31 +1975,36 @@ class PublicIndexView(ListView):
         except (ValueError, TypeError) as err:
             raise Http404(f"Invalid page ({page_number}): {err}") from err
 
+        start = (page_number - 1) * page_size
+        preview = self.search_fragment == "preview" and not start
+        limit = 2 if preview else page_size + 1
         page_ids = streamed_page_ids(self.request) if query else None
-        if page_ids is None and self.public_search_uses_sql:
-            # Reuse the chronological index probe for broad metadata matches.
-            # SQLite can otherwise choose the visibility index and sort all
-            # qualifying rows for the first page. Fetch display fields afterward.
-            start = (page_number - 1) * page_size
+        hydration = queryset
+        if (sql_page := getattr(self.request, "_archivebox_sql_page", None)) is not None and not self.selected_folder:
+            page_ids = [UUID(pk) for pk in sql_page[:limit]]
+        elif hasattr(self, "public_rank_scope"):
+            # Intersect provider IDs only up to the first visible lookahead.
+            # Counting the full cached membership would repeat the search
+            # before the first row could be rendered.
+            hydration = self.public_rank_scope
+            page_ids = ranked_page_ids(hydration, state["ids"], start=start, size=limit)
+        elif page_ids is None and self.public_search_uses_sql:
+            # SQLite can otherwise sort every match before applying LIMIT.
             page_ids = snapshot_page(
                 queryset.values_list("pk", flat=True),
                 base_queryset=Snapshot.objects.values_list("pk", flat=True),
                 start=start,
-                size=page_size + 1,
+                size=limit,
             )
         if page_ids is not None:
-            # Recheck visibility and the complete expression on just these
-            # rows. Rebuilding all matching tag assignments delays even a
-            # one-row preview for a common tag.
-            hydration = queryset.filter(pk__in=page_ids).order_by()
+            # Recheck visibility and the complete expression on just these rows.
+            page_ids = page_ids[:limit]
+            hydration = hydration.filter(pk__in=page_ids).order_by()
             hydration.query._archivebox_candidate_row = True
             by_id = {snapshot.pk: snapshot for snapshot in hydration}
             snapshots = [by_id[pk] for pk in page_ids if pk in by_id]
-        elif query:
-            # URL searches need only the requested rows and one lookahead;
-            # counting all LIKE matches first scans the collection twice.
-            start = (page_number - 1) * page_size
-            snapshots = list(queryset[start : start + page_size + 1])
+        elif query or self.request.user.is_authenticated:
+            snapshots = list(queryset[start : start + limit])
         else:
             snapshots = self._ordered_public_page_from_order_index(page_number=page_number, page_size=page_size)
         if not snapshots and page_number > 1:
@@ -1990,10 +2013,16 @@ class PublicIndexView(ListView):
         # cost. Otherwise the lookahead is only a lower bound: an absent count
         # is preferable to an on-request scan or a cached total smaller than
         # the rows we just observed. Cached overestimates are acceptable here.
-        observed_count = (page_number - 1) * page_size + len(snapshots)
+        observed_count = start + len(snapshots)
         self.public_snapshot_count = observed_count
-        if len(snapshots) > page_size:
-            summary = collection_summary(self.request.user, public=True) if not query and self.folder_query is None else None
+        if preview:
+            self.public_snapshot_count = None
+        elif len(snapshots) > page_size:
+            summary = (
+                collection_summary(self.request.user, public=True)
+                if not query and self.folder_query is None and not self.request.user.is_authenticated
+                else None
+            )
             cached_count = summary["snapshots"] if summary is not None else None
             self.public_snapshot_count = cached_count if cached_count is not None and cached_count >= observed_count else None
 
@@ -2049,7 +2078,7 @@ class PublicIndexView(ListView):
             and search_mode_backend
             and context["paginator"].count == 0,
         )
-        context["public_snapshot_count"] = context["paginator"].count if uses_membership_cache else self.public_snapshot_count
+        context["public_snapshot_count"] = None if public_search_pending else self.public_snapshot_count
         count = context["public_snapshot_count"]
         context["public_page_count"] = (
             max(1, (count + context["paginator"].per_page - 1) // context["paginator"].per_page) if count is not None else None
@@ -2122,23 +2151,26 @@ class PublicIndexView(ListView):
 
     @cached_property
     def folder_tree(self):
-        # Autocomplete and stream requests reuse the list queryset without
-        # rendering its sidebar. Only pay for public witnesses if needed.
-        return Folder.tree(public=True)
+        # A selected folder may depend on rules outside the visible tree.
+        # Reuse the same Folder read for the compiler and the visible paths.
+        return Folder.tree(public=True, request=self.request, folders=self._folder_rules.folders.values() if self.selected_folder else None)
 
     def get_queryset(self, **kwargs):
         self.selected_folder = self.request.GET.get("folder", "")
         self.folder_query = None
         self.folder_breadcrumbs = []
+        folder_sort = False
         if self.selected_folder:
+            from archivebox.core.smart_folders import RuleQuery
+
+            self._folder_rules = RuleQuery()
             by_id = {str(folder.pk): folder for folder in self.folder_tree}
             selected = by_id.get(self.selected_folder)
             if selected is None:
                 raise Http404("Folder not found")
-            from archivebox.core.smart_folders import RuleQuery
-
-            self.folder_query = RuleQuery().folder(selected.pk)
-            if selected.is_smart:
+            self.folder_query = self._folder_rules.folder(selected.pk)
+            folder_sort = selected.is_smart
+            if folder_sort:
                 self.ordering = RuleQuery.ordering(selected)
             while selected:
                 self.folder_breadcrumbs.insert(0, selected)
@@ -2157,7 +2189,7 @@ class PublicIndexView(ListView):
         if tag or domain:
             self.folder_query = (self.folder_query if self.folder_query is not None else Q()) & scope
         qs = (
-            public_snapshots_queryset(super().get_queryset(**kwargs))
+            discoverable_snapshots_queryset(self.request, super().get_queryset(**kwargs))
             .select_related("crawl__created_by")
             .only(*self._base_public_snapshot_fields())
         )
@@ -2182,9 +2214,8 @@ class PublicIndexView(ListView):
         cached_state = get_cached_public_search_state(self.request)
         self.public_search_state = cached_state
         if cached_state is not None and cached_state.get("done") and search_mode in {"query", "meta"}:
-            folder_sort = self.selected_folder and any(f.is_smart and str(f.pk) == self.selected_folder for f in self.folder_tree)
             if search_mode == "meta":
-                filtered = metadata_queryset(qs, query, ranked=not folder_sort)
+                filtered = metadata_queryset(qs, query, ranked=not folder_sort, public=True)
             else:
                 filtered = sql_snapshot_search(qs, query, public=True, ranked=not folder_sort, settled=True)
             if filtered is not None:
@@ -2196,7 +2227,7 @@ class PublicIndexView(ListView):
             from archivebox.search.query import filter_search_ids
 
             filtered = filter_search_ids(qs, cached_ids)
-            if self.selected_folder and any(f.is_smart and str(f.pk) == self.selected_folder for f in self.folder_tree):
+            if folder_sort:
                 return filtered.order_by(*self.ordering)
             self.public_rank_scope = qs
             return filtered.order_by("pk")
@@ -2204,15 +2235,18 @@ class PublicIndexView(ListView):
         return qs.none()
 
     def get(self, *args, **kwargs):
-        if self.request.user.is_authenticated:
+        if is_admin_user(self.request):
             return redirect("/admin/core/snapshot/")
-        if get_request_config(self.request).PUBLIC_INDEX:
+        if self.request.user.is_authenticated or get_request_config(self.request).PUBLIC_INDEX:
             phase = self.request.headers.get("X-ArchiveBox-Search-Fragment")
             if phase == "pagination":
                 # Count only the public queryset. Never reuse an admin count or
                 # hydrate rows and manifests again just to finish the footer.
                 queryset = self.get_queryset()
-                total = queryset.order_by().values("pk").count()
+                total = snapshot_page_count(queryset)
+                if total is None:
+                    # The existing footer has working Previous / Next links.
+                    return HttpResponse(status=204, headers={"Cache-Control": "private, no-store"})
                 paginator = self.get_paginator(range(total), self.get_paginate_by(queryset))
                 try:
                     page = paginator.page(self.request.GET.get(self.page_kwarg, 1))
@@ -2225,11 +2259,17 @@ class PublicIndexView(ListView):
                 )
             else:
                 self.search_fragment = phase if phase in {"preview", "rows"} and self.request.GET.get("q") else None
-                response = super().get(*args, **kwargs)
+                try:
+                    response = super().get(*args, **kwargs)
+                except InvalidPage:
+                    # "last" cannot be resolved from a lower bound.
+                    return HttpResponse(status=503, headers={"Cache-Control": "private, no-store"})
             patch_vary_headers(
                 response,
                 ("X-ArchiveBox-Search-Fragment", "X-ArchiveBox-Search-Rows", "X-ArchiveBox-Search-Generation", "X-ArchiveBox-Search-Page"),
             )
+            if self.request.user.is_authenticated:
+                patch_cache_control(response, private=True, no_store=True)
             if hasattr(self, "row_cursor"):
                 response["X-ArchiveBox-Search-Rows"] = self.row_cursor
                 response["X-ArchiveBox-Search-Retained"] = str(self.retained_rows)
@@ -2244,12 +2284,23 @@ class PublicIndexView(ListView):
             return _admin_login_redirect_or_forbidden(self.request)
 
 
-# The public web host intentionally has no CSRF cookie. Authenticated POSTs are
-# re-protected in post(); integrations should use the token-authenticated API.
-@method_decorator(csrf_exempt, name="dispatch")
 class AddView(UserPassesTestMixin, FormView):
     template_name = "add.html"
     form_class = AddLinkForm
+
+    def _preferred_persona(self) -> str | None:
+        saved_persona = self.request.COOKIES.get("archivebox_add_persona", "")
+        name_limit = Persona._meta.get_field("name").max_length
+        # UTF-8 percent encoding can use twelve bytes per character.
+        # AddLinkForm still resolves this hint through its visible queryset.
+        if name_limit and 0 < len(saved_persona) <= name_limit * 12:
+            try:
+                saved_persona = unquote(saved_persona, errors="strict")
+            except UnicodeDecodeError:
+                saved_persona = ""
+            if 0 < len(saved_persona) <= name_limit:
+                return saved_persona
+        return None
 
     def get_initial(self):
         """Prefill native capture fields when opening More options from another view."""
@@ -2257,18 +2308,8 @@ class AddView(UserPassesTestMixin, FormView):
         if self.request.method in {"GET", "HEAD"}:
             if "persona" in self.request.GET:
                 initial["persona"] = self.request.GET["persona"]
-            else:
-                saved_persona = self.request.COOKIES.get("archivebox_add_persona", "")
-                name_limit = Persona._meta.get_field("name").max_length
-                # UTF-8 percent encoding can use twelve bytes per character.
-                # AddLinkForm still resolves this hint through its visible queryset.
-                if name_limit and 0 < len(saved_persona) <= name_limit * 12:
-                    try:
-                        saved_persona = unquote(saved_persona, errors="strict")
-                    except UnicodeDecodeError:
-                        saved_persona = ""
-                    if 0 < len(saved_persona) <= name_limit:
-                        initial["persona"] = saved_persona
+            elif saved_persona := self._preferred_persona():
+                initial["persona"] = saved_persona
             url = self.request.GET.get("url", None)
             if url:
                 initial["url"] = url if "://" in url else f"https://{url}"
@@ -2301,7 +2342,7 @@ class AddView(UserPassesTestMixin, FormView):
         return kwargs
 
     def test_func(self):
-        return get_request_config(self.request).PUBLIC_ADD_VIEW or self.request.user.is_authenticated
+        return can_add_crawl(self.request)
 
     @timed_admin_view
     @method_decorator(never_cache)
@@ -2325,9 +2366,104 @@ class AddView(UserPassesTestMixin, FormView):
 
     def post(self, request: HttpRequest, *args: object, **kwargs: object):
         handler = self.preview_input if request.POST.get("preview") == "1" else super().post
-        if request.user.is_authenticated:
-            return csrf_protect(handler)(request, *args, **kwargs)
+        if "savepagenow" in request.POST:
+            return self._save_page_now(request, request.POST["savepagenow"])
         return handler(request, *args, **kwargs)
+
+    def _latest_snapshot_for_url(self, requested_url: str):
+        return (
+            discoverable_snapshots_queryset(
+                self.request,
+                SnapshotView.find_snapshots_for_url(requested_url),
+            )
+            .order_by("-bookmarked_at", "-created_at", "-timestamp")
+            .first()
+        )
+
+    def _anonymous_persona(self) -> Persona | None:
+        try:
+            persona = Persona.find_named(get_request_config(self.request).ANONYMOUS_PERSONA)
+        except ValidationError:
+            return None
+        return persona if persona and persona.permissions == PERMISSIONS_PUBLIC else None
+
+    def _save_page_now(self, request, add_url, *, anonymous=False):
+        try:
+            add_url = validate_url(add_url)
+        except ValueError:
+            return HttpResponse(status=400)
+        # A capture may have appeared between the navigation and form submission.
+        if not anonymous and (snapshot := self._latest_snapshot_for_url(add_url)):
+            return redirect(build_snapshot_detail_url(snapshot, request=request))
+        # Automatic submissions can only use Anonymous. The Default Persona
+        # needs its own submit button on the signed-in confirmation form.
+        if not anonymous:
+            choice = request.POST.get("save_as")
+            confirmed = request.POST.get("confirmed") == "1"
+            if choice == "anonymous":
+                # DNS may have changed while the user was logging in.
+                if not confirmed and not is_public_target(add_url):
+                    return HttpResponseForbidden()
+                anonymous = True
+            elif choice != "default" or not confirmed:
+                return HttpResponseForbidden()
+        # A public save must resolve the configured public Persona exactly.
+        # The interactive form's fallback to another profile is unsafe here.
+        options = {"request": None if anonymous else request, "defer_plugin_groups": True}
+        persona = None
+        if anonymous:
+            persona = self._anonymous_persona()
+            if persona is None:
+                return HttpResponseForbidden()
+            name = persona.name
+        else:
+            # An explicit Default button must not silently use the last Persona
+            # selected on /add/, whose preference cookie is scoped to that path.
+            name = get_request_config(request).DEFAULT_PERSONA
+        defaults_form = SavePageNowForm(initial={"persona": name}, **options)
+        if defaults_form.default_persona is None or (anonymous and defaults_form.default_persona != persona):
+            return HttpResponseForbidden()
+        if not anonymous and defaults_form.default_persona.name.casefold() != name.casefold():
+            return HttpResponseForbidden()
+        # Save Page Now creates a Snapshot directly, bypassing the worker's
+        # seed filter. Check Anonymous before persisting even the source URL.
+        if anonymous:
+            config = defaults_form.default_config
+            if not Crawl.url_passes_compiled_filters(
+                add_url,
+                allowlist=Crawl.split_filter_patterns(config.URL_ALLOWLIST),
+                denylist=Crawl.effective_url_denylist(config),
+            ):
+                return HttpResponseForbidden()
+        form_data = QueryDict(mutable=True)
+        form_data["url"] = add_url
+        form_data["persona"] = defaults_form.default_persona.name
+        form_data["config"] = "{}"
+        for field in (
+            "depth",
+            "max_urls",
+            "crawl_max_size",
+            "crawl_timeout",
+            "timeout",
+            "snapshot_max_size",
+            "delete_after",
+            "crawl_max_concurrent_snapshots",
+            "permissions",
+        ):
+            form_data[field] = str(defaults_form.fields[field].initial or 0)
+        if defaults_form.fields["start_paused"].initial:
+            form_data["start_paused"] = "on"
+
+        form = SavePageNowForm(data=form_data, **options)
+        if not form.is_valid():
+            return HttpResponse(status=400)
+        if anonymous and form.cleaned_data["persona"] != persona:
+            return HttpResponseForbidden()
+
+        crawl = self._create_crawl_from_form(form, anonymous=anonymous)
+        snapshot = Snapshot.from_json({"url": add_url, "tags": form.cleaned_data.get("tag", "")}, overrides={"crawl": crawl})
+        assert snapshot is not None
+        return redirect(build_snapshot_detail_url(snapshot, request=request))
 
     def preview_input(self, request, *args, **kwargs):
         from itertools import islice
@@ -2440,6 +2576,7 @@ class AddView(UserPassesTestMixin, FormView):
             excluded_keys = (
                 host_config_keys()
                 | UI_MANAGED_CONFIG_KEYS
+                | {"DEFAULT_URL_DENYLIST"}
                 | {name.upper() for key, names in _plugin_enabled_input_names() if key in picker_flags for name in names}
             )
             raw_config = redact_sensitive_config(
@@ -2545,8 +2682,8 @@ class AddView(UserPassesTestMixin, FormView):
             "stdout": "",
         }
 
-    def _create_crawl_from_form(self, form, *, created_by_id=None) -> Crawl:
-        from archivebox.cli.archivebox_add import add
+    def _create_crawl_from_form(self, form, *, created_by_id=None, anonymous=False) -> Crawl:
+        from archivebox.cli.archivebox_add import add, http_add_label
         from archivebox.plugins.selection import format_plugin_selection
 
         urls_input = form.cleaned_data["url"]
@@ -2575,7 +2712,7 @@ class AddView(UserPassesTestMixin, FormView):
         delete_after = str(form.cleaned_data.get("delete_after") or "0").strip() or "0"
         crawl_max_concurrent_snapshots = int(form.cleaned_data["crawl_max_concurrent_snapshots"])
         permissions = str(form.cleaned_data.get("permissions") or "public").strip().lower()
-        can_override_crawl_config = self._can_override_crawl_config()
+        can_override_crawl_config = not anonymous and self._can_override_crawl_config()
         selected_plugins = form.cleaned_data.get("plugins", [])
         plugins = format_plugin_selection(selected_plugins) if can_override_crawl_config else ""
         schedule = form.cleaned_data.get("schedule", "").strip() if can_override_crawl_config else ""
@@ -2595,12 +2732,8 @@ class AddView(UserPassesTestMixin, FormView):
             persona.ensure_dirs()
 
         if created_by_id is None:
-            if self.request.user.is_authenticated:
-                created_by_id = self.request.user.pk
-            else:
-                from archivebox.base_models.models import get_or_create_system_user_pk
-
-                created_by_id = get_or_create_system_user_pk()
+            # Anonymous is a capture Persona. The signed-in staff user owns the job.
+            created_by_id = self.request.user.pk
 
         config = {}
         effective_config = get_config(persona=persona) if persona else get_config()
@@ -2628,6 +2761,7 @@ class AddView(UserPassesTestMixin, FormView):
         config["ONLY_NEW"] = bool(url_filters.get("only_new"))
         crawl, _snapshots = add(
             urls=urls,
+            label=http_add_label(self.request.headers.get("Origin", ""), "Web UI Add Page"),
             depth=depth,
             max_urls=max_urls,
             crawl_max_size=crawl_max_size,
@@ -2646,9 +2780,6 @@ class AddView(UserPassesTestMixin, FormView):
         )
         if notes:
             crawl.safe_update({"notes": sanitize_html_text(notes)}, refresh=False)
-        if permissions and crawl.config.get("PERMISSIONS") != permissions:
-            next_config = {**crawl.config, "PERMISSIONS": permissions}
-            crawl.safe_update({"config": next_config}, refresh=True)
         if start_paused:
             crawl.pause()
 
@@ -2716,20 +2847,35 @@ class AddView(UserPassesTestMixin, FormView):
 
 
 class WebAddView(AddView):
-    def _latest_snapshot_for_url(self, requested_url: str):
-        return (
-            direct_snapshots_queryset(
-                self.request,
-                SnapshotView.find_snapshots_for_url(requested_url),
-            )
-            .order_by("-bookmarked_at", "-created_at", "-timestamp")
-            .first()
-        )
-
     def _normalize_add_url(self, requested_url: str) -> str:
         if requested_url.startswith(("http://", "https://")):
             return requested_url
         return f"https://{requested_url}"
+
+    def test_func(self):
+        # Guests may see choices on the login host even on a private instance.
+        # This view's POST only remembers a selection, it never creates a crawl.
+        return super().test_func() or (
+            not self.request.user.is_authenticated and host_matches(self.request.get_host().lower(), get_admin_host(request=self.request))
+        )
+
+    @method_decorator(csrf_protect)
+    def post(self, request, *args, **kwargs):
+        if request.user.is_authenticated or not host_matches(request.get_host().lower(), get_admin_host(request=request)):
+            return HttpResponseForbidden()
+        url = self._normalize_add_url(self._requested_url(request, kwargs, args))
+        choice = request.POST.get("save_as")
+        if choice not in {"default", "anonymous"} or (choice == "anonymous" and not self._anonymous_persona()):
+            return HttpResponseForbidden()
+        # Keep the choice out of the archived URL and bind it to this session
+        # and destination. A link alone must never select automatic submission.
+        request.session["savepagenow"] = {
+            "url": url,
+            "time": time.time(),
+            "auto_submit": choice == "anonymous" and is_public_target(url),
+        }
+        next_url = quote(request.get_full_path(), safe="/:")
+        return redirect(f"{build_admin_url('/admin/login/', request=request)}?next={next_url}")
 
     def _requested_url(self, request, kwargs, args) -> str:
         """The target URL of /web/<url>, including its own query string.
@@ -2749,7 +2895,13 @@ class WebAddView(AddView):
         if requested_url:
             snapshot = self._latest_snapshot_for_url(requested_url)
             if snapshot:
-                return redirect(build_snapshot_detail_url(snapshot.archive_path_from_db, request=request))
+                return redirect(build_snapshot_detail_url(snapshot, request=request))
+            # A miss enters Save Page Now, which may create a capture on GET.
+            # Keep replay available but stop before offering or starting a save.
+            if getattr(request, "migration_warning", ""):
+                from archivebox.core.middleware import MigrationMiddleware
+
+                return MigrationMiddleware.unavailable(request)
 
         request_host = (request.get_host() or "").lower()
         request_config = get_request_config(request)
@@ -2757,15 +2909,10 @@ class WebAddView(AddView):
         admin_host = get_admin_host(config=request_config, request=request)
         is_web_host = host_matches(request_host, web_host)
         is_admin_host = host_matches(request_host, admin_host)
-        if request.user.is_authenticated and not request_config.PUBLIC_ADD_VIEW and is_web_host and not is_admin_host:
+        if is_web_host and not is_admin_host:
             return redirect(build_admin_url(request.get_full_path(), request=request))
 
         if not self.test_func():
-            if is_web_host and not is_admin_host:
-                return redirect(build_admin_url(request.get_full_path(), request=request))
-            if is_admin_host:
-                next_url = quote(request.get_full_path(), safe="/:?=&")
-                return redirect(f"{build_admin_url('/admin/login/', request=request)}?next={next_url}")
             return HttpResponse(
                 format_html(
                     (
@@ -2782,46 +2929,60 @@ class WebAddView(AddView):
 
         return super().dispatch(request, *args, **kwargs)
 
+    @method_decorator(never_cache)
     def get(self, request: HttpRequest, *args: object, **kwargs: object):
         requested_url = self._requested_url(request, kwargs, args)
         if not requested_url:
             raise Http404
 
-        snapshot = self._latest_snapshot_for_url(requested_url)
-        if snapshot:
-            return redirect(build_snapshot_detail_url(snapshot.archive_path_from_db, request=request))
-
         add_url = self._normalize_add_url(requested_url)
-        assert self.form_class is not None
-        defaults_form = self.form_class()
-        form_data = QueryDict(mutable=True)
-        form_data.update(
+        if request.method == "HEAD":
+            return HttpResponse()
+        config = get_request_config(request)
+        admin_host = get_admin_host(config=config, request=request)
+        on_admin_host = host_matches(request.get_host().lower(), admin_host)
+        public_target = is_public_target(add_url)
+        if not on_admin_host:
+            return redirect(build_admin_url(request.get_full_path(), request=request))
+
+        signed_in = request.user.is_authenticated and on_admin_host
+        # A login redirect looks same-origin. Preserve the explicit choice
+        # once, and ask again if the user left the login page open too long.
+        pending = request.session.get("savepagenow") if signed_in else None
+        returning = pending and pending["url"] == add_url
+        if returning:
+            del request.session["savepagenow"]
+            # A LAN save must still wait for confirmation after login.
+            if pending.get("auto_submit") and public_target and time.time() - pending["time"] < 600:
+                return render(request, "core/savepagenow.html", {"url": add_url, "auto_submit": True})
+
+        # Check the original navigation. A POST initiated by this page always
+        # looks same-origin, even if a different site sent the browser here.
+        site = request.headers.get("Sec-Fetch-Site")
+        signed_in_click = (
+            signed_in
+            and request.headers.get("Sec-Fetch-Mode") == "navigate"
+            and request.headers.get("Sec-Fetch-Dest") == "document"
+            and request.headers.get("Sec-Fetch-User") == "?1"
+        )
+        trusted = site == "none" or (site == "same-origin" and not config.IS_LOWER_SECURITY_MODE)
+        if public_target and not returning and signed_in_click and trusted:
+            return render(request, "core/savepagenow.html", {"url": add_url, "auto_submit": True})
+        choose_url = "/add/?url=" + quote(add_url, safe="")
+        if not signed_in:
+            choose_url = "/admin/login/?next=" + quote(choose_url, safe="/")
+        return render(
+            request,
+            "core/savepagenow.html",
             {
                 "url": add_url,
-                "depth": defaults_form.fields["depth"].initial or "0",
-                "max_urls": defaults_form.fields["max_urls"].initial or 0,
-                "crawl_max_size": defaults_form.fields["crawl_max_size"].initial or "0",
-                "crawl_timeout": defaults_form.fields["crawl_timeout"].initial or 0,
-                "timeout": defaults_form.fields["timeout"].initial or 0,
-                "snapshot_max_size": defaults_form.fields["snapshot_max_size"].initial or "0",
-                "delete_after": defaults_form.fields["delete_after"].initial or "0",
-                "crawl_max_concurrent_snapshots": defaults_form.fields["crawl_max_concurrent_snapshots"].initial,
-                "persona": defaults_form.fields["persona"].initial or "Default",
-                "permissions": defaults_form.fields["permissions"].initial or "public",
-                "config": "{}",
+                "public_target": public_target,
+                "allow_anonymous": self._anonymous_persona() is not None,
+                "signed_in": signed_in,
+                "choose_url": choose_url,
+                "default_persona": config.DEFAULT_PERSONA if signed_in else "Default",
             },
         )
-        if defaults_form.fields["start_paused"].initial:
-            form_data["start_paused"] = "on"
-
-        form = self.form_class(data=form_data)
-        if not form.is_valid():
-            return self.form_invalid(form)
-
-        crawl = self._create_crawl_from_form(form)
-        snapshot = Snapshot.from_json({"url": add_url, "tags": form.cleaned_data.get("tag", "")}, overrides={"crawl": crawl})
-        assert snapshot is not None
-        return redirect(build_snapshot_detail_url(snapshot.archive_path_from_db, request=request))
 
 
 @render_with_table_view

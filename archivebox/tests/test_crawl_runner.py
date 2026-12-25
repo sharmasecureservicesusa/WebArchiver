@@ -16,9 +16,13 @@ pytestmark = pytest.mark.django_db
 @pytest.mark.parametrize("replacement_mb", [4, 64])
 @pytest.mark.parametrize("first_done", ["lighter", "replacement"])
 def test_runner_relearns_capture_cost_while_slots_refill(crawl, replacement_mb, first_done):
+    from archivebox.config.common import get_config
+    from archivebox.crawls.algorithm_urls_all_at_once import AlgorithmURLsAllAtOnce
     from archivebox.workers.runner import CrawlRunner, resource_admission
 
     runner = CrawlRunner(crawl)
+    algorithm = AlgorithmURLsAllAtOnce({}, depth=0, window=2, config=get_config(crawl=crawl))
+    runner.algorithm = algorithm
     previous = resource_admission.observed_snapshot_cost
     children = {}
 
@@ -45,6 +49,7 @@ def test_runner_relearns_capture_cost_while_slots_refill(crawl, replacement_mb, 
         child.stdin.close()
         assert await asyncio.wait_for(runner.snapshot_tasks.pop(name), 10) == 0
         del children[name]
+        algorithm.finishing.discard(name)
         runner._finish_warmup_snapshot(name)
 
     async def measure():
@@ -58,7 +63,12 @@ def test_runner_relearns_capture_cost_while_slots_refill(crawl, replacement_mb, 
             # With continuous work a replacement is already running when
             # the capture responsible for the previous peak exits.
             growth = await start("lighter", 32 * 1024 * 1024)
-            await start("replacement", replacement_mb * 1024 * 1024)
+            # The first child still owns its pages after releasing its tab.
+            # Its replacement must not inherit the entire process tree's cost.
+            algorithm.finishing.add("lighter")
+            combined = await start("replacement", replacement_mb * 1024 * 1024)
+            assert algorithm.capacity(len(runner.snapshot_tasks), 2) == (1, 1)
+            assert runner._memory_peak_cost == max(growth, combined // 2)
             assert runner._observed_snapshot_cost == peak
             # A download can outlive every capture in the adjacent slot.
             # The measured peak must still update in either completion order.
@@ -164,6 +174,40 @@ def test_runner_measures_active_growth_without_crediting_idle_memory(crawl):
         assert child.stdin is not None
         child.stdin.close()
         assert child.wait(timeout=10) == 0
+        asyncio.run(runner.bus.destroy(clear=False))
+
+
+@pytest.mark.django_db(transaction=True)
+def test_snapshot_preflight_keeps_database_on_orm_thread_and_preparation_closes_its_connection(crawl):
+    from threading import current_thread
+    from django.db.backends.signals import connection_created
+    from archivebox.core.models import Snapshot
+    from archivebox.workers.runner import CrawlRunner
+
+    snapshot = Snapshot.objects.create(crawl=crawl, url="https://www.python.org/about/", status="queued")
+    runner = CrawlRunner(crawl)
+    owner = current_thread()
+    workers = []
+
+    def opened(**kwargs):
+        if current_thread() is not owner:
+            workers.append(kwargs["connection"])
+
+    try:
+        runner.load_run_state()
+        # async_to_sync runs Django's thread-sensitive work on this thread.
+        # Resolving the output path must not reconnect from asyncio's file pool.
+        connection_created.connect(opened)
+        payload = async_to_sync(runner.load_snapshot_payload)(str(snapshot.id), prepare=False)
+        assert payload["output_dir"] == str(snapshot.output_dir)
+        assert not workers
+        # The actual preparation checks permissions and cache candidates.
+        # Its connection must not leak into the next job on the pool.
+        prepared = async_to_sync(asyncio.to_thread)(payload["_prepare"])
+        assert payload["output_dir"] == prepared["output_dir"]
+        assert workers and all(db.connection is None for db in workers)
+    finally:
+        connection_created.disconnect(opened)
         asyncio.run(runner.bus.destroy(clear=False))
 
 

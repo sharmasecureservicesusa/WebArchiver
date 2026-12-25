@@ -7,11 +7,11 @@ from django import forms
 
 from archivebox.base_models.admin import KeyValueWidget
 from archivebox.config.common import get_config, get_request_config, host_config_keys, parse_delete_after
-from archivebox.core.permissions import PERMISSIONS_CHOICES, PERMISSIONS_PUBLIC, filter_personas_by_permissions
+from archivebox.core.permissions import PERMISSIONS_CHOICES, PERMISSIONS_PUBLIC
 from archivebox.core.models import Folder
 from archivebox.core.widgets import FolderPicker, ScheduleWidget, TagEditorWidget, URLFiltersWidget
 from archivebox.crawls.schedule_util import validate_schedule
-from archivebox.misc.util import URL_REGEX, find_all_urls, parse_filesize_to_bytes
+from archivebox.misc.util import URL_REGEX, find_all_urls, parse_filesize_to_bytes, validate_url
 from archivebox.personas.models import Persona
 from archivebox.plugins.discovery import get_plugin_catalog
 from archivebox.plugins.forms import (
@@ -89,6 +89,28 @@ def edit_string_for_tag_names(tags) -> str:
         name = tag.name
         names.append(f'"{name}"' if "," in name or " " in name else name)
     return ", ".join(sorted(names))
+
+
+class URLFiltersField(forms.Field):
+    """Keep validation and normalization identical on Add, Domains and crawl edits."""
+
+    widget = URLFiltersWidget(source_selector="#id_urls")
+
+    def to_python(self, value):
+        from archivebox.crawls.models import Crawl
+        from archivebox.config.rule_views import url_rule_errors
+
+        value = value if isinstance(value, dict) else {}
+        errors = url_rule_errors(value.get("allowlist", ""), value.get("denylist", ""))
+        if errors:
+            raise forms.ValidationError([f"URL_{error['field'].upper()}: {error['message']}" for error in errors])
+        return {
+            "allowlist": "\n".join(Crawl.split_filter_patterns(value.get("allowlist", ""))),
+            "denylist": "\n".join(Crawl.split_filter_patterns(value.get("denylist", ""))),
+            "same_domain_only": bool(value.get("same_domain_only")),
+            "subpaths_only": bool(value.get("subpaths_only")),
+            "only_new": bool(value.get("only_new")),
+        }
 
 
 class AddLinkForm(PluginConfigFormMixin, forms.Form):
@@ -244,7 +266,7 @@ class AddLinkForm(PluginConfigFormMixin, forms.Form):
             },
         ),
     )
-    url_filters = forms.Field(
+    url_filters = URLFiltersField(
         label="URL allowlist / denylist",
         required=False,
         widget=URLFiltersWidget(source_selector='textarea[name="url"]', sync_config=False),
@@ -341,26 +363,35 @@ class AddLinkForm(PluginConfigFormMixin, forms.Form):
         if self.can_override_crawl_config:
             self.fields["folder"].queryset = Folder.objects.destinations()
         else:
-            self.fields.pop("folder")
+            if self.request and self.request.user.is_staff and self.request.user.has_perm("core.view_folder"):
+                from archivebox.core.permissions import scoped_records
+
+                self.fields["folder"].queryset = scoped_records(self.request.user, Folder.objects.destinations(), "change")
+            else:
+                self.fields.pop("folder")
+            # A missing Persona would otherwise select Default in the CLI.
+            self.fields["persona"].required = True
 
         # Persona creation belongs to init/server startup, never a GET of /add/.
         persona_queryset = Persona.objects.order_by("name")
         if not self.can_override_crawl_config:
-            persona_queryset = filter_personas_by_permissions(persona_queryset, {PERMISSIONS_PUBLIC})
+            persona_queryset = persona_queryset.filter(permissions=PERMISSIONS_PUBLIC)
         self.fields["persona"].queryset = persona_queryset
 
-        selected_persona = (
-            (persona_queryset.filter(name=self.initial["persona"]).first() if self.initial.get("persona") else None)
-            or persona_queryset.filter(name__iexact="Default").first()
-            or persona_queryset.first()
-        )
+        default_name = "Default"
         machine_inputs = {}
         if self.request is not None:
             # Persona overrides still resolve independently, but every part of
             # this request must use the same committed Machine settings.
-            get_request_config(self.request)
+            config = get_request_config(self.request)
+            default_name = config.DEFAULT_PERSONA if self.request.user.is_authenticated else config.ANONYMOUS_PERSONA
             machine = self.request._archivebox_config_machine
             machine_inputs = {"machine": machine, "include_machine": machine is not None}
+        selected_persona = (
+            (persona_queryset.filter(name=self.initial["persona"]).first() if self.initial.get("persona") else None)
+            or persona_queryset.filter(name__iexact=default_name).first()
+            or persona_queryset.first()
+        )
         default_config = get_config(persona=selected_persona, resolve_plugins=self.can_override_crawl_config, **machine_inputs)
         self.default_persona = selected_persona
         self.default_config = default_config
@@ -468,22 +499,6 @@ class AddLinkForm(PluginConfigFormMixin, forms.Form):
             raise forms.ValidationError("Enter at least one valid URL.")
         return value
 
-    def clean_url_filters(self):
-        from archivebox.crawls.models import Crawl
-        from archivebox.config.rule_views import url_rule_errors
-
-        value = self.cleaned_data.get("url_filters") or {}
-        errors = url_rule_errors(value.get("allowlist", ""), value.get("denylist", ""))
-        if errors:
-            raise forms.ValidationError([f"URL_{error['field'].upper()}: {error['message']}" for error in errors])
-        return {
-            "allowlist": "\n".join(Crawl.split_filter_patterns(value.get("allowlist", ""))),
-            "denylist": "\n".join(Crawl.split_filter_patterns(value.get("denylist", ""))),
-            "same_domain_only": bool(value.get("same_domain_only")),
-            "subpaths_only": bool(value.get("subpaths_only")),
-            "only_new": bool(value.get("only_new")),
-        }
-
     def clean_max_urls(self):
         value = self.cleaned_data.get("max_urls")
         return int(value or 0)
@@ -571,6 +586,16 @@ class AddLinkForm(PluginConfigFormMixin, forms.Form):
             raise forms.ValidationError(str(err))
 
         return schedule
+
+
+class SavePageNowForm(AddLinkForm):
+    def clean_url(self):
+        # /web/ submits one complete URL. The free-text extractor used for
+        # pasted lists can miss valid URLs such as bracketed IPv6 addresses.
+        try:
+            return validate_url(self.cleaned_data["url"])
+        except ValueError as err:
+            raise forms.ValidationError(str(err)) from err
 
 
 class TagWidget(forms.TextInput):

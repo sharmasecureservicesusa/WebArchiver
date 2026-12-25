@@ -33,26 +33,31 @@
     const editor = root.querySelector('.query'), menu = root.querySelector('.suggestions');
     const options = root.querySelector('[role="listbox"]'), feedback = root.querySelector('.feedback');
     const hidden = root.querySelector('input[name]'), clear = root.querySelector('.abx-query-clear');
-    const precedenceHint = root.querySelector('.precedence-hint');
     const examples = JSON.parse(root.dataset.examples || '[]');
 
     // A dialog's scroll pane clips ordinary dropdowns. Keep the list in this
     // editor for focus/ARIA, but let the browser paint it in the top layer.
-    const dialogMenu = root.closest('dialog') && 'showPopover' in menu && CSS.supports('width: anchor-size(width)');
+    const dialogMenu = root.closest('dialog, .editor-body') && 'showPopover' in menu && CSS.supports('width: anchor-size(width)');
     if (dialogMenu) menu.popover = 'manual';
 
     const operators = JSON.parse(root.dataset.operators);
+    const lookups = new Map();
+    const advanced = JSON.parse(root.dataset.lookups || '{}');
+    for (const [fields,ops] of advanced.fields || []) fields.forEach(field => lookups.set(field,ops));
     for (const op of operators) op.values = op.choices || [];
     const lookup = {__proto__: null, ...Object.fromEntries(operators.flatMap(op => [op.key,...(op.aliases || [])].map(key => [key,op])))};
     lookup.tag = lookup.tags; // Accepted on input; suggest only the canonical tags: spelling.
     const listFields = new Set(['tags','plugins','filetype']);
     const literalFields = new Set(['meta']);
     const freeSuggestions = new Set(['title','url','linksto','linkedfrom','after','before','bookmarked', ...literalFields]);
-    const freeFields = new Set(['tags','plugins','folder','owner','status','permissions','title','url','linksto','linkedfrom','domain','site','after','before','bookmarked', ...literalFields]);
     const quotedText = /^"(?:\\.|[^"\\])+"$/;
     const tagList = /^(?:"(?:\\.|[^"\\])+"|[^",\s]+)(?:,(?:"(?:\\.|[^"\\])+"|[^",\s]+))*$/;
     const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    const icon = name => `<svg aria-hidden="true"><use href="${esc(root.dataset.icons)}#${esc(name)}"></use></svg>`;
+    // Plugin icons can be glyphs. Keep them out of the editor's textContent
+    // so copying, submitting and restoring the caret use only the query.
+    const icon = name => /^[a-z][a-z0-9-]*$/i.test(name)
+      ? `<svg aria-hidden="true"><use href="${esc(root.dataset.icons)}#${esc(name)}"></use></svg>`
+      : `<span aria-hidden="true" data-icon="${esc(name)}"></span>`;
     let query = hidden.value, focused = false, composing = false, menuOpen = false, selected = -1, suggestions = [];
     let rendering = false, lastPaint = '', history = [{text:query,anchor:0,focus:0}], historyIndex = 0;
 
@@ -103,11 +108,14 @@
         const neg = /^~+/.exec(raw)?.[0] || '';
         const operand = raw.slice(neg.length);
         // Only an unquoted field name at the beginning can introduce an operator.
-        const parts = operand.startsWith('"') ? null : /^([a-z][a-z0-9_]*):(.*)$/i.exec(operand);
+        const parts = operand.startsWith('"') ? null : /^([a-z][a-z0-9_.]*):(.*)$/i.exec(operand);
         const key = parts?.[1].toLowerCase();
         result.push({
           start, end, raw, neg,
           key: lookup[key]?.key || key, writtenKey: key, value: parts?.[2],
+          // Match search.language.parse without registering every field/lookup
+          // pair for autocomplete. The server validates fields and permissions.
+          django: key && /^[a-z][a-z0-9_.]*__[a-z_]+$/.test(key),
           exact: quotedText.test(operand)
         });
       }
@@ -117,7 +125,6 @@
     // Leave unfinished syntax in the field so it remains editable as typed.
     function annotateScopes(terms) {
       let index = 0;
-      let hasMixedPrecedence = false;
       const precedence = {AND: 2, OR: 1};
       const mark = (token, first, last) => {
         token.scope = [first.start, last.end];
@@ -128,7 +135,6 @@
         if (!branch.conjunction) return;
         branch.first.andGroupStarts = (branch.first.andGroupStarts || 0) + 1;
         branch.last.andGroupEnds = (branch.last.andGroupEnds || 0) + 1;
-        hasMixedPrecedence = true;
       }
       function operand(depth) {
         const token = terms[index];
@@ -177,18 +183,17 @@
       while (index < terms.length) {
         if (!expression(1, 0)) index++;
       }
-      return hasMixedPrecedence;
     }
     function valid(token) {
-      if (!lookup[token.key] || !token.value || token.value.endsWith(',')) return false;
+      if ((!lookup[token.key] && !token.django) || !token.value || token.value.endsWith(',')) return false;
+      if (token.django) return token.value.startsWith('"') ? quotedText.test(token.value) : !token.value.includes('"');
       // Suggestions are examples. A partial plugin or tag name is itself a valid
       // filter; waiting for an exact suggestion would hide its badge while editing.
       if (token.key === 'tags' || token.key === 'plugins') return tagList.test(token.value);
       if ((token.value.match(/(?<!\\)"/g) || []).length % 2) return false;
       const value = token.value.replace(/^"|"$/g,'');
       if (['after','before','bookmarked'].includes(token.key)) return /^\d{4}(-\d{2}){0,2}$/.test(value);
-      if (freeFields.has(token.key)) return true;
-      return token.key === 'filetype' && /^(?:"[a-z0-9]+"|[a-z0-9]+)(?:,(?:"[a-z0-9]+"|[a-z0-9]+))*$/i.test(token.value);
+      return token.key !== 'filetype' || /^(?:"[a-z0-9]+"|[a-z0-9]+)(?:,(?:"[a-z0-9]+"|[a-z0-9]+))*$/i.test(token.value);
     }
     function activeToken(pos = selection()) {
       const at = pos.focus;
@@ -225,10 +230,7 @@
       const low = Math.min(pos.anchor, pos.focus);
       const high = Math.max(pos.anchor, pos.focus);
       paintedTerms = tokens(query);
-      const showPrecedence = annotateScopes(paintedTerms);
-      precedenceHint.hidden = !showPrecedence;
-      if (showPrecedence) editor.setAttribute('aria-describedby', precedenceHint.id);
-      else editor.removeAttribute('aria-describedby');
+      annotateScopes(paintedTerms);
       for (const token of paintedTerms) {
         pieces.push(esc(query.slice(offset, token.start)));
         pieces.push('<span class="and-group">'.repeat(token.andGroupStarts || 0));
@@ -237,6 +239,7 @@
         const classes = [];
         if ((field || token.exact) && !editing) classes.push('filter-badge');
         if (field && !editing && ['domain','site','url','linksto','linkedfrom'].includes(token.key)) classes.push('host-filter');
+        if (field && !editing && token.django) classes.push('django-filter');
         if (!editing && (token.exact || (field && literalFields.has(token.key) && quotedText.test(token.value)))) {
           classes.push('exact');
         }
@@ -245,7 +248,7 @@
         if (token.raw === 'OR') classes.push('alternative-separator');
         if (token.raw === '(' || token.raw === ')') classes.push('group-mark');
         const decoration = field && !editing
-          ? `<span class="badge-icon" contenteditable="false" aria-hidden="true">${icon(lookup[token.key].icon)}</span>`
+          ? `<span class="badge-icon" contenteditable="false" aria-hidden="true">${icon(token.django ? 'database' : lookup[token.key].icon)}</span>`
           : '';
         pieces.push(`<span class="${classes.join(' ')}" data-start="${token.start}">${decoration}${esc(token.raw)}</span>`);
         pieces.push('</span>'.repeat(token.andGroupEnds || 0));
@@ -283,9 +286,57 @@
       const typed = operand.replace(/^"|"$/g,'').replace(/\\(["\\])/g,'$1');
       return {prior, operand, typed};
     }
+    function djangoCompletions(prefix, neg, value) {
+      const suggestions = [];
+      // On narrow screens keep the changing part visible. The input above
+      // already shows the plugin, hook and status common to every choice.
+      const add = (label,detail) => {
+        if (!label.startsWith(prefix)) return;
+        const shared = label.startsWith(scope) && label !== scope ? scope : '';
+        suggestions.push({label,shared,detail,icon:'database',replacement:neg+label+value,operator:true});
+      };
+      // Keep the scope in the replacement, but reuse the ordinary result
+      // fields after a plugin, optional hook and optional status.
+      const root = 'archiveresult__';
+      let scope = root;
+      if (advanced.plugins && root.startsWith(prefix) && prefix !== root) add(root,'');
+      const plugin = prefix.split('__')[1];
+      if (advanced.plugins && prefix.startsWith(root)) {
+        for (const name of Object.keys(advanced.plugins)) add(root+name+'__','Plugin');
+        if (Object.hasOwn(advanced.plugins,plugin) && prefix.startsWith(root+plugin+'__')) {
+          scope += plugin+'__';
+          const hooks = advanced.plugins[plugin];
+          for (const hook of hooks) add(scope+hook+'__','Hook');
+          const hook = hooks.find(name => prefix.startsWith(scope+name+'__'));
+          if (hook) scope += hook+'__';
+          for (const status of advanced.statuses) add(scope+status+'__','Status');
+          const status = advanced.statuses.find(name => prefix.startsWith(scope+name+'__'));
+          if (status) scope += status+'__';
+        }
+      }
+      const path = prefix.startsWith(scope) ? root+prefix.slice(scope.length) : prefix;
+      const split = path.lastIndexOf('__');
+      if (split < 0) return suggestions;
+      const field = path.slice(0,split);
+      const base = prefix.slice(0,prefix.lastIndexOf('__')+2);
+      const parent = field.slice(0,field.lastIndexOf('__'));
+      const ops = lookups.get(field) || (advanced.json?.includes(parent) && advanced.regex);
+      for (const [op,detail] of Object.entries(ops || {})) add(base+op+':',detail);
+      // Suggest just the next relation, never the Cartesian product of
+      // plugins, hooks, result fields and lookups.
+      const children = new Set();
+      for (const name of lookups.keys()) {
+        if (name.startsWith(field+'__')) children.add(name.slice(field.length+2).split('__')[0]);
+      }
+      for (const child of children) add(base+child+'__','');
+      return suggestions;
+    }
     function completions(token, wholeToken, parts) {
       if (!token.key || !lookup[token.key]) {
-        const prefix = token.raw.replace(/^~/,'').toLowerCase();
+        const prefix = token.raw.slice(token.neg.length).toLowerCase();
+        if (!token.key && (prefix.includes('__') || (prefix.length >= 3 && 'archiveresult__'.startsWith(prefix)))) {
+          return djangoCompletions(prefix, token.neg, wholeToken.value || '');
+        }
         return operators.filter(op => [op.key,...(op.aliases || [])].some(k => k.startsWith(prefix))).map(op => {
           const key = op.aliases?.find(a => prefix && a.startsWith(prefix)) || op.key;
           return {label:key+':',detail:op.description,icon:op.icon,replacement:(token.raw.startsWith('~')?'~':'')+key+':',operator:true};
@@ -383,7 +434,10 @@
       menu.hidden = suggestions.length === 0;
       if (dialogMenu) menu.togglePopover(!menu.hidden);
       editor.setAttribute('aria-expanded',String(!menu.hidden));
-      options.innerHTML = suggestions.map((s,i) => `<button type="button" class="suggestion cursor-interaction${s.examples ? ' django-operators' : ''}" role="option" id="${hidden.id}-option-${i}" data-index="${i}" aria-selected="${i===selected}">${icon(s.icon)}<span class="suggestion-name">${esc(s.label)}</span><span class="suggestion-detail">${esc(s.detail)}</span></button>`).join('');
+      const optionLabel = s => s.shared
+        ? `<span class="lookup-prefix">${esc(s.shared)}</span>${esc(s.label.slice(s.shared.length))}`
+        : esc(s.label);
+      options.innerHTML = suggestions.map((s,i) => `<button type="button" class="suggestion cursor-interaction${s.examples ? ' django-operators' : ''}" role="option" id="${hidden.id}-option-${i}" data-index="${i}" aria-selected="${i===selected}">${icon(s.icon)}<span class="suggestion-name">${optionLabel(s)}</span><span class="suggestion-detail">${esc(s.detail)}</span></button>`).join('');
       fitMenu();
       if (reset) options.scrollTop = 0;
       selectSuggestion(selected);
@@ -587,6 +641,7 @@
     clear.addEventListener('click',() => change('',{anchor:0,focus:0}));
     hidden.type = 'hidden';
     hidden.addEventListener('archivebox:load', () => {
+      feedback.textContent = '';
       query = hidden.value; history=[{text:query,anchor:0,focus:0}]; historyIndex=0; paint();
     });
     paint();

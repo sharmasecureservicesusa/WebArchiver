@@ -3,15 +3,31 @@
 import json
 import logging
 import re
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache, reduce
 from operator import and_, or_
 
 from django.db import connections
-from django.db.models import BinaryField, BooleanField, Case, Exists, Func, JSONField, OuterRef, Q, QuerySet, TextField, Value, When
+from django.db.models import (
+    BinaryField,
+    BooleanField,
+    Case,
+    Exists,
+    Func,
+    JSONField,
+    OuterRef,
+    Q,
+    QuerySet,
+    Subquery,
+    TextField,
+    Value,
+    When,
+)
 from django.db.models.expressions import RawSQL
 from django.db.models.functions import Cast, Coalesce, Length, Lower, StrIndex
+from django.db.models.fields.json import HasKeyLookup
 from django.db.models.lookups import Exact, GreaterThan, IContains, IRegex, Regex
 from django.db.models.sql import Query
 from django.db.models.sql.where import WhereNode
@@ -42,6 +58,7 @@ TOKEN = re.compile(r'\s+|[()~]|[^\s()~"]+')
 UNQUOTED_ITEM = re.compile(r'[^",\s]+')
 JSON_STRING = json.JSONDecoder()
 ALIASES = {"tag": "tags", "site": "domain", "linkedto": "linksto"}
+PUBLIC_ADVANCED_FIELDS = {"title", "url", "bookmarked_at", "created_at", "status", "permissions", "tags__name", "domain", "output_size"}
 OPERATORS = {
     "folder": ("folder", "Folder name or nested path"),
     "tags": ("tag", "Tag name contains this text"),
@@ -142,7 +159,7 @@ def parse(source):
         if (
             field != "deep"
             and field not in OPERATORS
-            and not re.fullmatch(r"[a-z][a-z0-9_]*__[a-z_]+", field)
+            and not re.fullmatch(r"[a-z][a-z0-9_.]*__[a-z_]+", field)
             and field not in plugin_operators()
         ):
             raise ValueError(f"Unknown field {field}")
@@ -277,7 +294,7 @@ def sql_predicate_cost(predicate):
         # Composing an operator must not require teaching the scheduler its
         # class name, field name, or JSON key/value matching semantics.
         iteration_cost, query_cost, expression_cost = getattr(expr, "sql_cost", (0, 0, 0))
-        json_iterations += iteration_cost
+        json_iterations += iteration_cost + isinstance(expr, HasKeyLookup)
         subqueries += query_cost
         expressions += expression_cost
         if isinstance(expr, QuerySet):
@@ -616,6 +633,78 @@ FILETYPE_EXTENSIONS = {
 }
 
 
+def article_results():
+    from archivebox.plugins.discovery import get_snapshot_role_names
+    from archivebox.plugins.output_groups import output_group_for_plugin
+
+    providers = get_snapshot_role_names("article")
+    if not providers:
+        # Catalogs predating the article role expose the two readers as the
+        # first two HTML replay providers in the Article text stack.
+        providers = tuple(name for name in get_snapshot_role_names("html_replay") if output_group_for_plugin(name) == "article_text")[:2]
+
+    # Article providers save the reader document and its plain text. A styled
+    # HTML shell, embedded images or metadata can be large even for a login
+    # prompt. Require 500 bytes of extracted text on the same successful row.
+    return ArchiveResult.objects.filter(
+        plugin__in=providers,
+        status=ArchiveResult.StatusChoices.SUCCEEDED,
+        # JSON strings and SQLite's JSON null sort above numbers. Limit both
+        # bounds to file sizes so unknown sizes cannot count as article text.
+        **{
+            "output_files__content.html__size__gt": 0,
+            "output_files__content.html__size__lte": sys.maxsize,
+            "output_files__content.txt__size__gte": 500,
+            "output_files__content.txt__size__lte": sys.maxsize,
+        },
+    )
+
+
+COLLECTION_FILETYPES = {"music", "podcast", "paper"}
+
+
+def filter_output_plugins(results, filetype):
+    """Scope both the search and the page projection to the actual producer."""
+    if filetype not in COLLECTION_FILETYPES:
+        return results
+    results = results.filter(status=ArchiveResult.StatusChoices.SUCCEEDED)
+    if filetype == "paper":
+        # The PDF printer generates a copy of almost every HTML page.
+        return results.exclude(plugin="pdf")
+    if filetype == "music":
+        return results.filter(plugin="ytdlp")
+    return results.filter(plugin__in=("podcast_archiver", "ytdlp"))
+
+
+# Use the same boundaries for page titles and filenames. A bare track
+# number or "#" is common on albums, so require an explicit episode marker.
+PODCAST_TITLE = r"(?:^|[^a-z])(?:podcasts?|(?:episode|ep)[ ._#-]*[0-9]+)(?:[^a-z]|$)"
+
+
+def audio_source():
+    # Size and duration overlap for live sets and spoken word. Explicit
+    # provider routes win over ambiguous titles (including a song called
+    # "Podcast"). Leave mixed playlists to the individual file names.
+    spotify = r"^https?://open\.spotify\.com/(?:intl-[^/]+/)?(?:embed/)?"
+    return Case(
+        When(plugin="podcast_archiver", then=Value("podcast")),
+        When(snapshot__url__iregex=spotify + "(track|album)/", then=Value("music")),
+        When(snapshot__url__iregex=spotify + "(episode|show)/", then=Value("podcast")),
+        When(
+            Q(
+                snapshot__url__iregex=(
+                    r"^https?://([^.\/]+\.)*(blubrry\.com|libsyn\.com|simplecast(audio)?\.com|podbean\.com|podtrac\.com|megaphone\.fm|buzzsprout\.com|"
+                    r"overcast\.fm|pca\.st|pocketcasts\.com|acast\.com|fireside\.fm|transistor\.fm|anchor\.fm|selfhosted\.show|thewaroncars\.org)/"
+                ),
+            )
+            | Q(snapshot__url__iregex=r"(^|[./_-])(podcasts?|episodes?)([./_?-]|$)")
+            | Q(snapshot__title__iregex=PODCAST_TITLE),
+            then=Value("podcast"),
+        ),
+        default=Value(""),
+    )
+
+
 class MatchingOutputFiles(Func):
     """Test for matching output or return the matching manifest entries."""
 
@@ -624,7 +713,8 @@ class MatchingOutputFiles(Func):
     def __init__(self, filetype, *, exists=False):
         self.filetype = filetype
         self.exists = exists
-        super().__init__("output_files", output_field=BooleanField() if exists else JSONField())
+        expressions = [audio_source()] if filetype in ("music", "podcast") else []
+        super().__init__("output_files", *expressions, output_field=BooleanField() if exists else JSONField())
 
     def as_sql(self, compiler, connection, **extra_context):
         column, params = compiler.compile(self.source_expressions[0])
@@ -645,15 +735,38 @@ class MatchingOutputFiles(Func):
             match = "f.key REGEXP %s"
         # MIME types cover extensionless responses. Older captures may have
         # only filenames. Keep absent sizes distinct from known empty files.
-        extensions = FILETYPE_EXTENSIONS.get(self.filetype, (f".{self.filetype}",))
-        pattern = "|".join(map(re.escape, sorted(extensions)))
-        predicate = f"""CASE WHEN {valid} THEN
-            COALESCE(CAST({size} AS TEXT), '1') <> '0'
-            AND (lower({mime}) LIKE %s OR {match})
-            ELSE FALSE END"""
+        kind = {"music": "audio", "podcast": "audio", "paper": "pdf"}.get(self.filetype, self.filetype)
+        extensions = FILETYPE_EXTENSIONS.get(kind, (f".{kind}",))
+        mime_pattern = "application/pdf" if kind == "pdf" else f"{kind}/%"
+        if connection.vendor == "postgresql":
+            # Paths in response manifests can be very long. Only compare the
+            # final extension, without running a regex over the whole path.
+            suffix = "(strpos(f.key, '.') > 0 AND lower(split_part(f.key, '.', -1)) = ANY(%s))"
+            params = (*params, mime_pattern, sorted(ext[1:] for ext in extensions))
+        else:
+            suffix = match
+            pattern = "|".join(map(re.escape, sorted(extensions)))
+            params = (*params, mime_pattern, rf"(?i)(?:{pattern})\Z")
+        conditions = [f"COALESCE(CAST({size} AS TEXT), '1') <> '0'", f"(lower({mime}) LIKE %s OR {suffix})"]
+        if self.filetype in COLLECTION_FILETYPES:
+            conditions.append(f"COALESCE(lower({mime}), '') NOT LIKE 'text/%%'")
+        if self.filetype in ("music", "podcast"):
+            # A single playlist can contain both songs and episodes. Apply
+            # the same classification per entry in search and rendering.
+            source, source_params = compiler.compile(self.source_expressions[1])
+            conditions.append(f"(CASE {source} WHEN 'podcast' THEN TRUE WHEN 'music' THEN FALSE ELSE {match} END) = %s")
+            params += (*source_params, "(?i)" + PODCAST_TITLE, self.filetype == "podcast")
+            if self.filetype == "music":
+                # Test the audio bytes alone. The snapshot can include a large video.
+                if connection.vendor == "postgresql":
+                    conditions.append(f"CASE WHEN ({size}) ~ '^[0-9]+$' THEN ({size})::numeric > %s ELSE FALSE END")
+                else:
+                    conditions.append(f"CAST({size} AS INTEGER) > %s")
+                params += (150_000,)
+        predicate = f"CASE WHEN {valid} THEN {' AND '.join(conditions)} ELSE FALSE END"
         select = "1" if self.exists else aggregate
         sql = f"(SELECT {select} FROM {entries} AS f WHERE {predicate})"
-        return ("EXISTS " + sql if self.exists else sql), (*params, f"{self.filetype}/%", rf"(?i)(?:{pattern})\Z")
+        return ("EXISTS " + sql if self.exists else sql), params
 
 
 class OutputPathExists(Func):
@@ -704,6 +817,10 @@ class _CandidateRowPredicate(Func):
     output_field = BooleanField()
     arity = 2
 
+    def __init__(self, indexed, point, *, candidates=None):
+        super().__init__(indexed, point)
+        self.candidates = candidates
+
     def get_cost_expressions(self):
         # The two forms are alternatives, not cumulative work. Global scan
         # planning costs the indexed form; bounded verification uses the other.
@@ -724,6 +841,36 @@ def snapshots_with_matching_tags(names):
             Q(Exists(assignments.filter(snapshot_id=OuterRef("pk")))),
         ),
     )
+
+
+def result_exists(results, db):
+    if connections[db].vendor != "postgresql":
+        return Q(Exists(results))
+    # In an OR PostgreSQL can hash all matching results before reading
+    # even the first snapshot. Keep the lookup on its snapshot_id index.
+    # Coalesce preserves EXISTS semantics under negation when no row matches.
+    hits = results.order_by().annotate(hit=Value(True))
+    return Q(Coalesce(Subquery(hits.values("hit")[:1]), False))
+
+
+def filetype_predicate(filetype, db):
+    results = article_results() if filetype == "article" else filter_output_plugins(ArchiveResult.objects.all(), filetype)
+    if filetype != "article":
+        results = results.filter(MatchingOutputFiles(filetype, exists=True))
+    # Most results are empty. Avoid running a set-returning function for
+    # each one, even when a snapshot has dozens of attempted plugins.
+    postgres = connections[db].vendor == "postgresql"
+    if postgres:
+        results = results.order_by().exclude(output_files={})
+    point = result_exists(results.filter(snapshot_id=OuterRef("pk")), db)
+    if not postgres or filetype not in ("music", "podcast"):
+        return point
+
+    # IN already ignores duplicate IDs. DISTINCT forces a full aggregation
+    # even when a folder, domain or tag narrows this to a few snapshots.
+    # A semi-join lets PostgreSQL choose either existing index.
+    indexed = Q(pk__in=results.values("snapshot_id"))
+    return Q(_CandidateRowPredicate(indexed, point))
 
 
 def tags_predicate(term, *, exact=False):
@@ -770,20 +917,12 @@ def sql_leaf(term, db, *, rules=None, stack=(), public=False):
         # and relationship semantics as the manual Smart Folder builder.
         from archivebox.core.smart_folders import RuleQuery
 
+        from archivebox.search.advanced import advanced_term, REGEX_LOOKUPS
+
         field, lookup = f.rsplit("__", 1)
-        if public and field not in {
-            "title",
-            "url",
-            "bookmarked_at",
-            "created_at",
-            "status",
-            "permissions",
-            "tags__name",
-            "domain",
-            "output_size",
-        }:
+        if public and (field not in PUBLIC_ADVANCED_FIELDS or lookup in REGEX_LOOKUPS):
             raise ValueError("This advanced field is available only in authenticated administrative searches.")
-        return (rules or RuleQuery()).advanced_term(field, lookup, v, stack)
+        return advanced_term(rules or RuleQuery(), field, lookup, v, stack, db)
     if f == "folder":
         from archivebox.core.smart_folders import RuleQuery
 
@@ -839,22 +978,13 @@ def sql_leaf(term, db, *, rules=None, stack=(), public=False):
         if f == "plugins":
             return reduce(
                 and_,
-                (
-                    Q(
-                        Exists(
-                            results.filter(
-                                substring("plugin", s, match_case=match_case),
-                                status="succeeded",
-                            ),
-                        ),
-                    )
-                    for s in parts
-                ),
+                (result_exists(results.filter(substring("plugin", s, match_case=match_case), status="succeeded"), db) for s in parts),
             )
         grouped = Q()
-        for filetype in FILETYPE_EXTENSIONS.keys() & set(parts):
-            grouped |= Q(Exists(results.filter(MatchingOutputFiles(filetype, exists=True))))
-        parts = [part for part in parts if part not in FILETYPE_EXTENSIONS]
+        manifest_types = FILETYPE_EXTENSIONS.keys() | COLLECTION_FILETYPES | {"article"}
+        for filetype in manifest_types & set(parts):
+            grouped |= filetype_predicate(filetype, db)
+        parts = [part for part in parts if part not in manifest_types]
         # Recorded paths include directories and compound filenames. Anchor
         # the match to the last extension so e.g. report.pdf.html is HTML.
         extensions = [part for part in parts if "." not in part and "/" not in part]

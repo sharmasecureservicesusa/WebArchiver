@@ -13,7 +13,6 @@ from signal_webhooks.utils import get_webhook_model
 from signal_webhooks.typing import METHOD_SIGNALS
 from signal_webhooks.utils import reference_for_model
 from archivebox.api.webhook_events import (
-    IMMEDIATE,
     RELATIONSHIP_EVENTS,
     TAG_EVENTS,
     active_relationship,
@@ -123,7 +122,6 @@ def deliver_webhooks(instance, data, method, *, metadata=None, subscriptions=Non
     # events use their exact signal name, on the same Rule model.
     if subscriptions is None:
         hooks = get_webhook_model().objects.filter(
-            IMMEDIATE,
             ref=reference_for_model(type(instance)),
             signal__in=(*METHOD_SIGNALS.get(method, ()), method),
             enabled=True,
@@ -136,12 +134,20 @@ def deliver_webhooks(instance, data, method, *, metadata=None, subscriptions=Non
             hooks = hooks.filter(relationship__in=["", metadata.get("relationship", "")])
         hooks = list(hooks)
         if any(hook.query for hook in hooks):
-            from archivebox.api.snapshot_rules import matching_snapshots
             from archivebox.core.smart_folders import RuleQuery
+            from archivebox.api.snapshot_rules import matching_snapshots, rule_search
 
             compiler = RuleQuery()
             scope = type(instance).objects.filter(pk=instance.pk)
-            hooks = [hook for hook in hooks if not hook.query or matching_snapshots(hook, scope, compiler).exists()]
+            selected = []
+            for hook in hooks:
+                if not hook.query:
+                    selected.append(hook)
+                    continue
+                with rule_search(hook):
+                    if matching_snapshots(hook, scope, compiler).exists():
+                        selected.append(hook)
+            hooks = selected
     else:
         hooks = subscriptions
     if not hooks:
@@ -157,11 +163,12 @@ def deliver_webhooks(instance, data, method, *, metadata=None, subscriptions=Non
             if external and not event_options(type(instance), method).get("blocking"):
                 # A post-save callback can still be inside the crawl's lifecycle
                 # lock even after DB commit. Its HTTP/subprocess work may need
-                # that same lock. Preserve ordering/stop_processing by deferring
-                # this subscription AND the remaining subscriptions together.
-                remaining = hooks[index:]
+                # that same lock. Hold back later rules only when this rule
+                # can stop them. A crawl claim can last hours, and independent
+                # native actions must run when each snapshot commits.
+                remaining = hooks[index:] if subscription.stop_processing else [subscription]
 
-                def after_release():
+                def after_release(remaining=remaining):
                     try:
                         if method != "DELETE" and instance.pk:
                             try:
@@ -173,7 +180,9 @@ def deliver_webhooks(instance, data, method, *, metadata=None, subscriptions=Non
                         logger.warning("Rule failed after lifecycle lock release.", exc_info=True)
 
                 if after_lifecycle_locks(after_release):
-                    return succeeded
+                    if subscription.stop_processing:
+                        return succeeded
+                    continue
             if subscription.actions:
                 success = execute_actions(subscription, instance, method, payload)
             else:
@@ -186,7 +195,7 @@ def deliver_webhooks(instance, data, method, *, metadata=None, subscriptions=Non
                 )
             subscription.increment_health_stats(success)
             succeeded = succeeded and success
-            if success and subscription.stop_processing:
+            if not success and subscription.stop_processing:
                 break
     finally:
         executing_webhook.reset(token)

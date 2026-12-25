@@ -8,11 +8,21 @@ from rich.console import Console
 logger = logging.getLogger(__name__)
 
 
+def is_postgres_disconnect(error: BaseException | None) -> bool:
+    from django.db import OperationalError, connection
+
+    # Broken sockets can lack a SQLSTATE. Server-side query failures such
+    # as timeouts or deadlocks must still propagate to the caller.
+    if not isinstance(error, OperationalError) or connection.vendor != "postgresql":
+        return False
+    code = getattr(error.__cause__, "sqlstate", None)
+    return not code or code.startswith(("08", "57P0"))
+
+
 def recover_orchestrator_state(*, include_plugins: bool = False, crawl_id: str | None = None) -> dict[str, int]:
     from archivebox.crawls.models import Crawl
     from archivebox.core.models import ArchiveResult, Snapshot
     from archivebox.machine.models import Process
-    from archivebox.misc.db import uses_crawl_claims
     from archivebox.crawls.locks import owned_crawl_ids, recover_expired_crawl_processes
     from django.db.models import Exists, OuterRef, Q, Subquery, Value
     from django.db.models.functions import Coalesce
@@ -23,12 +33,10 @@ def recover_orchestrator_state(*, include_plugins: bool = False, crawl_id: str |
     snapshot_filter = {"crawl_id": crawl_id} if crawl_id else {}
     # A new local runner proves nothing about live owners on other nodes.
     # Keep the exclusion in SQL so each repair checks current ownership.
-    crawls = Crawl.objects.all()
-    snapshots = Snapshot.objects.all()
-    if uses_crawl_claims():
-        recover_expired_crawl_processes()
-        crawls = crawls.exclude(pk__in=owned_crawl_ids())
-        snapshots = snapshots.exclude(crawl_id__in=owned_crawl_ids())
+    recover_expired_crawl_processes()
+    owners = owned_crawl_ids(live_only=True)
+    crawls = Crawl.objects.exclude(pk__in=owners)
+    snapshots = Snapshot.objects.exclude(crawl_id__in=owners)
     cleaned = {
         "processes_stale_running": 0 if crawl_id else Process.cleanup_stale_running(),
         "processes_orphaned_workers": 0 if crawl_id else Process.cleanup_orphaned_workers(),
@@ -87,9 +95,7 @@ def recover_orchestrator_state(*, include_plugins: bool = False, crawl_id: str |
         process_type=Process.TypeChoices.HOOK,
         status=Process.StatusChoices.RUNNING,
     )
-    active_child_snapshots = Snapshot.objects.filter(crawl_id=OuterRef("pk")).filter(
-        Q(status__in=Snapshot.OPEN_STATES) | Q(status=Snapshot.StatusChoices.SEALED, config__RETRY_PLUGINS__0__isnull=False),
-    )
+    active_child_snapshots = Snapshot.objects.filter(crawl_id=OuterRef("pk"), status__in=Snapshot.OPEN_STATES)
     due_child_snapshots = active_child_snapshots.exclude(status=Snapshot.StatusChoices.PAUSED).filter(
         Q(retry_at__isnull=True) | Q(retry_at__lte=now),
     )
@@ -103,8 +109,10 @@ def recover_orchestrator_state(*, include_plugins: bool = False, crawl_id: str |
     # SQLite's all-one-status statistics favor a table scan once retry_at is
     # included. Check the covering status index before acquiring a write lock
     # and reading those payload pages; do not cache this across recovery passes.
-    queued_crawls = crawls.filter(status=Crawl.StatusChoices.QUEUED, **crawl_filter)
-    if queued_crawls.exists():
+    # The owner subquery needs the primary key, forcing SQLite to fetch the
+    # large rows. Probe status alone and recheck ownership on every update.
+    if Crawl.objects.filter(status=Crawl.StatusChoices.QUEUED, **crawl_filter).exists():
+        queued_crawls = crawls.filter(status=Crawl.StatusChoices.QUEUED, **crawl_filter)
         cleaned["crawls_queued_without_retry_at"] = queued_crawls.filter(retry_at__isnull=True).update(retry_at=now, modified_at=now)
     cleaned["snapshots_queued_without_retry_at"] = snapshots.filter(
         status=Snapshot.StatusChoices.QUEUED,
@@ -141,7 +149,7 @@ def recover_orchestrator_state(*, include_plugins: bool = False, crawl_id: str |
     crawls.filter(
         id__in=Subquery(extension_only_snapshots.values("crawl_id")),
         status=Crawl.StatusChoices.SEALED,
-    ).update(status=Crawl.StatusChoices.STARTED, retry_at=now, modified_at=now)
+    ).update(status=Crawl.StatusChoices.QUEUED, retry_at=now, modified_at=now)
     cleaned["snapshots_sealed_with_extension_uploads_only"] = extension_only_snapshots.update(
         status=Snapshot.StatusChoices.QUEUED,
         retry_at=now,
@@ -167,6 +175,7 @@ def recover_orchestrator_state(*, include_plugins: bool = False, crawl_id: str |
     restartable = list(
         interrupted_snapshots.filter(has_running_process=False, crawl__status__in=Crawl.RUNNABLE_STATES),
     )
+    restarted_crawls = set()
     for snapshot in restartable:
         if snapshots.filter(pk=snapshot.pk, status=Snapshot.StatusChoices.STARTED, retry_at=snapshot.retry_at).update(
             status=Snapshot.StatusChoices.QUEUED,
@@ -174,6 +183,11 @@ def recover_orchestrator_state(*, include_plugins: bool = False, crawl_id: str |
             modified_at=now,
         ):
             cleaned["snapshots_started_without_running_results"] += 1
+            restarted_crawls.add(snapshot.crawl_id)
+
+    # A departing runner may already have requeued the parent with the
+    # interrupted child's lease. Local takeover needs both rows due together.
+    crawls.filter(pk__in=restarted_crawls, status=Crawl.StatusChoices.QUEUED, retry_at__gt=now).update(retry_at=now, modified_at=now)
 
     # Paused/cancelled crawls own their children's next transition; only make
     # an orphaned lease due so the runner's pause/seal pass can apply it.
@@ -184,33 +198,30 @@ def recover_orchestrator_state(*, include_plugins: bool = False, crawl_id: str |
         .values("id"),
     ).update(retry_at=now, modified_at=now)
 
-    # Broken lock repair: STARTED + retry_at=NULL is an orphaned ownership
-    # lease. Recovery only unlocks scheduling; the runner owns any subsequent
-    # lifecycle transition, including sealing rows whose children/results
-    # are already final.
-    # Earlier extension recovery may have reopened a crawl in this same pass.
-    # Check now, rather than reusing a status sample taken before those writes.
-    started_crawls = crawls.filter(status=Crawl.StatusChoices.STARTED, **crawl_filter)
-    if started_crawls.exists():
-        recoverable_started_crawls = started_crawls.filter(
-            Q(retry_at__isnull=True) | Q(retry_at__gt=now),
-        )
-
-        due_started_crawls = recoverable_started_crawls.annotate(has_due_child=Exists(due_child_snapshots)).filter(has_due_child=True)
-        cleaned["crawls_started_with_due_snapshots"] = due_started_crawls.update(retry_at=now, modified_at=now)
-        future_started_crawls = recoverable_started_crawls.annotate(
+    # A dead runner can leave a past, future or missing deadline. Requeue
+    # every unowned STARTED parent, letting the runner seal completed work.
+    if Crawl.objects.filter(status=Crawl.StatusChoices.STARTED, **crawl_filter).exists():
+        started_crawls = crawls.filter(status=Crawl.StatusChoices.STARTED, **crawl_filter)
+        requeue = {"status": Crawl.StatusChoices.QUEUED, "modified_at": now}
+        due_started_crawls = started_crawls.annotate(has_due_child=Exists(due_child_snapshots)).filter(has_due_child=True)
+        # Mirror the next child's schedule just as CrawlRunner does on release.
+        # Stamping old backlog with the recovery time would move it ahead of
+        # newer submissions that have no snapshot rows yet.
+        next_due = Subquery(due_child_snapshots.order_by("retry_at").values("retry_at")[:1])
+        cleaned["crawls_started_with_due_snapshots"] = due_started_crawls.update(retry_at=Coalesce(next_due, Value(now)), **requeue)
+        future_started_crawls = started_crawls.annotate(
             has_active_child=Exists(active_child_snapshots),
             has_due_child=Exists(due_child_snapshots),
             next_child_retry=next_future_child_retry,
         ).filter(has_active_child=True, has_due_child=False)
         cleaned["crawls_started_waiting_on_future_snapshots"] = future_started_crawls.update(
             retry_at=Coalesce("next_child_retry", Value(now)),
-            modified_at=now,
+            **requeue,
         )
-        finished_started_crawls = recoverable_started_crawls.annotate(has_active_child=Exists(active_child_snapshots)).filter(
+        finished_started_crawls = started_crawls.annotate(has_active_child=Exists(active_child_snapshots)).filter(
             has_active_child=False,
         )
-        cleaned["crawls_started_without_active_snapshots"] = finished_started_crawls.update(retry_at=now, modified_at=now)
+        cleaned["crawls_started_without_active_snapshots"] = finished_started_crawls.update(retry_at=now, **requeue)
 
     repair_messages = {
         "processes_stale_running": (

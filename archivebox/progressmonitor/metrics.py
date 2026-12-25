@@ -12,11 +12,12 @@ from time import time
 from atomicwrites import atomic_write
 from django.core.cache import cache
 from django.db import close_old_connections, connections
-from django.db.models import Count, Q
+from django.db.models import Count, Exists, OuterRef, Q
 from django.utils import timezone
 
 from archivebox.config.constants import CONSTANTS
 from archivebox.machine.detect import get_live_system_stats
+from archivebox.progressmonitor.collection import failed_load_count
 
 _refresh_lock = Lock()
 REFRESH_SECONDS = 60
@@ -24,16 +25,18 @@ REFRESH_SECONDS = 60
 
 def recent_nodes(now):
     from archivebox.core.templatetags.core_tags import machine_health_warning
+    from archivebox.crawls.base_algorithm import live_runner_machines
     from archivebox.machine.models import Machine, Process
 
-    # Count each machine once, including short-lived hooks between polls.
+    # Keep idle runners visible and include short-lived captures between polls.
     since = now - timedelta(minutes=5)
     work = Process.objects.filter(created_at__range=(since, now), process_type__in=[Process.TypeChoices.HOOK, Process.TypeChoices.BINARY])
-    nodes = list(Machine.objects.filter(pk__in=work.values("machine_id")).order_by("hostname").values_list("hostname", "stats"))
+    machines = live_runner_machines() | Machine.objects.filter(pk__in=work.values("machine_id"))
+    nodes = list(machines.order_by("hostname").values_list("hostname", "stats"))
     if len(nodes) < 2:
         return None
     warnings = Counter()
-    lines = ["Capture activity in the last 5 minutes"]
+    lines = ["Live runners and captures in the last 5 minutes"]
     for hostname, stats in nodes:
         stats = stats if isinstance(stats, dict) else {}
         name = f"{stats['node']} ({hostname})" if stats.get("node") else hostname
@@ -94,23 +97,48 @@ def progress_metrics(user, *, crawl_id=None, snapshot_id=None, system_only=False
         def refresh():
             try:
                 close_old_connections()
-                from archivebox.core.models import Snapshot
+                from archivebox.core.models import ArchiveResult, Snapshot
 
                 if not system_only:
+                    from archivebox.plugins.discovery import get_archive_result_names, get_plugin_catalog
+
                     now = timezone.now()
                     # Existing downloaded_at index bounds this to one hour, not the
                     # archive's lifetime. Finish SQL before any OS/filesystem work.
-                    scope = Snapshot.objects.filter(downloaded_at__gte=now - timedelta(hours=1), downloaded_at__lte=now)
+                    scope = Snapshot.objects.filter(
+                        status=Snapshot.StatusChoices.SEALED,
+                        downloaded_at__gte=now - timedelta(hours=1),
+                        downloaded_at__lte=now,
+                    )
                     if owner_id is not None:
                         scope = scope.filter(crawl__created_by_id=owner_id)
                     if crawl_id:
                         scope = scope.filter(crawl_id=crawl_id)
                     if snapshot_id:
                         scope = scope.filter(pk=snapshot_id)
+                    # Sealing advances the queue even for failed loads. Require a
+                    # saved Web output and reject Chrome error pages, including
+                    # navigations that started before the rolling hour. A wget-only
+                    # capture can succeed without launching a browser.
+                    results = ArchiveResult.objects.filter(snapshot_id=OuterRef("pk"))
+                    navigation = results.filter(plugin="chrome", hook_name__contains="chrome_navigate")
+                    succeeded = ArchiveResult.StatusChoices.SUCCEEDED
+                    web = [
+                        name
+                        for plugin in get_plugin_catalog().values()
+                        if plugin.manifest.get("snapshot_output_group") == "html"
+                        for name in get_archive_result_names(plugin.name)
+                    ]
+                    content = results.filter(plugin__in=web, status=succeeded, output_size__gt=0)
+                    captured = Exists(content) & ~Exists(navigation.exclude(status=succeeded))
                     throughput = scope.aggregate(
+                        successful=Count("url", distinct=True, filter=captured),
+                        navigation_failures=failed_load_count(),
                         last_hour=Count("downloaded_at"),
                         last_30_minutes=Count("downloaded_at", filter=Q(downloaded_at__gte=now - timedelta(minutes=30))),
                     )
+                    if not throughput["navigation_failures"]:
+                        del throughput["navigation_failures"]
                     nodes = recent_nodes(now) if owner_id is None else None
                 system = cache.get("progress-system-metrics")
                 if system is None or time() - system["sampled_at"] >= REFRESH_SECONDS:

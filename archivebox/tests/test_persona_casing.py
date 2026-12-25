@@ -18,7 +18,7 @@ def test_cli_create_reuses_case_insensitive_persona(initialized_archive):
     second = run_archivebox_cmd(["persona", "create", "--permissions=public", "PERSONAL"], cwd=initialized_archive, check=True)
     assert json.loads(second.stdout)["id"] == json.loads(first.stdout)["id"]
     with closing(sqlite3.connect(initialized_archive / "index.sqlite3")) as db:
-        rows = db.execute("SELECT name, config FROM personas_persona WHERE name != 'Default'").fetchall()
+        rows = db.execute("SELECT name, config FROM personas_persona WHERE name NOT IN ('Default', 'Anonymous')").fetchall()
     assert len(rows) == 1
     assert rows[0][0] == "personal"
     assert json.loads(rows[0][1])["PERMISSIONS"] == "private"
@@ -26,6 +26,7 @@ def test_cli_create_reuses_case_insensitive_persona(initialized_archive):
 
 @pytest.mark.django_db
 def test_add_form_reuses_existing_lowercase_default(admin_client, admin_user):
+    Persona.objects.filter(name__in=["Default", "Anonymous"]).delete()
     original = Persona.objects.create(name="default", created_by=admin_user)
     response = admin_client.get("/add/", HTTP_HOST=ADMIN_TEST_HOST)
     assert response.status_code == 200
@@ -34,38 +35,95 @@ def test_add_form_reuses_existing_lowercase_default(admin_client, admin_user):
 
 @pytest.mark.django_db
 def test_add_form_does_not_create_personas(admin_client):
+    Persona.objects.all().delete()
     assert not Persona.objects.exists()
     response = admin_client.get("/add/", HTTP_HOST=ADMIN_TEST_HOST)
     assert response.status_code == 200
     assert not Persona.objects.exists()
 
 
-def test_init_creates_default_persona(initialized_archive):
+def test_init_creates_default_and_anonymous_personas(initialized_archive):
     with closing(sqlite3.connect(initialized_archive / "index.sqlite3")) as db:
-        assert db.execute("SELECT name FROM personas_persona").fetchall() == [("Default",)]
+        assert db.execute("SELECT name, permissions FROM personas_persona ORDER BY name").fetchall() == [
+            ("Anonymous", "public"),
+            ("Default", "public"),
+        ]
+        configs = {name: json.loads(value) for name, value in db.execute("SELECT name, config FROM personas_persona")}
+        assert "URL_DENYLIST" not in configs["Default"]
+        assert "URL_ALLOWLIST" not in configs["Anonymous"]
+        assert configs["Anonymous"]["URL_DENYLIST"].splitlines() == [
+            f"preset:{key}"
+            for key in (
+                "login",
+                "passwords",
+                "gmail",
+                "email",
+                "messages",
+                "banking",
+                "checkout",
+                "nsfw",
+                "accounts",
+                "health",
+                "personal",
+                "payroll",
+                "documents",
+                "cloud",
+                "calendar",
+                "ai",
+            )
+        ]
     assert (initialized_archive / "personas" / "Default" / "chrome_profile").is_dir()
 
 
-def test_server_initializes_default_persona_for_existing_collections(initialized_archive):
+def test_anonymous_persona_is_seeded_once(initialized_archive):
+    run_archivebox_cmd(["manage", "migrate", "personas", "0004"], cwd=initialized_archive, check=True)
+    with closing(sqlite3.connect(initialized_archive / "index.sqlite3")) as db:
+        db.execute("""UPDATE personas_persona SET name='anonymous', config='{"PERMISSIONS":"private","TIMEOUT":77}'
+                      WHERE name='Anonymous'""")
+        db.commit()
+        original = db.execute("SELECT id, name, config FROM personas_persona ORDER BY name").fetchall()
+        assert len(original) == 2
+        run_archivebox_cmd(["init", "--quick"], cwd=initialized_archive, check=True)
+        assert db.execute("SELECT id, name, config FROM personas_persona ORDER BY name").fetchall() == original
+
+
+@pytest.mark.parametrize("spelling", ["Anonymous", "anonymous"])
+def test_persona_fixtures_only_run_on_upgrade(initialized_archive, spelling):
     from archivebox.tests.conftest import cli_env, get_free_port, start_archivebox_server, stop_server
 
-    # Pre-fix collections may have no persona row until the first visit to /add/.
+    # Older collections can have no Default and only the original public
+    # Anonymous row. Upgrade them even when an unrelated profile exists.
+    run_archivebox_cmd(["manage", "migrate", "personas", "0005"], cwd=initialized_archive, check=True)
+    with closing(sqlite3.connect(initialized_archive / "index.sqlite3")) as db:
+        db.execute("UPDATE personas_persona SET name='Research' WHERE name='Default'")
+        db.execute("""UPDATE personas_persona SET name=?, config='{"PERMISSIONS":"public"}' WHERE name='Anonymous'""", (spelling,))
+        db.commit()
+    run_archivebox_cmd(["init", "--quick"], cwd=initialized_archive, check=True)
+    with closing(sqlite3.connect(initialized_archive / "index.sqlite3")) as db:
+        configs = {name: json.loads(value) for name, value in db.execute("SELECT name, config FROM personas_persona")}
+        assert set(configs) == {"Research", "Default", spelling}
+        assert configs[spelling]["URL_DENYLIST"].startswith("preset:login\n")
+
+    # Explicit deletions after that migration must survive both init and
+    # server startup. Browser directories are independent of fixture rows.
     run_archivebox_cmd(
         ["manage", "shell", "--no-imports", "-c", "from archivebox.personas.models import Persona; Persona.objects.all().delete()"],
         cwd=initialized_archive,
         check=True,
     )
+    run_archivebox_cmd(["init", "--quick"], cwd=initialized_archive, check=True)
     port = get_free_port()
     try:
         start_archivebox_server(initialized_archive, port=port, env=cli_env(port=port, server=True))
         with closing(sqlite3.connect(initialized_archive / "index.sqlite3")) as db:
-            assert db.execute("SELECT name FROM personas_persona").fetchall() == [("Default",)]
+            assert db.execute("SELECT name FROM personas_persona").fetchall() == []
     finally:
         stop_server(initialized_archive)
 
 
 @pytest.mark.django_db(transaction=True)
 def test_admin_delete_preserves_files_and_recreation_adopts_directory_case(admin_client, admin_user):
+    Persona.objects.filter(name__in=["Default", "Anonymous"]).delete()
     persona = Persona.objects.create(name="personal", created_by=admin_user)
     persona.ensure_dirs()
     profile = persona.path / "chrome_profile" / "Preferences"
@@ -98,6 +156,7 @@ def test_admin_delete_preserves_files_and_recreation_adopts_directory_case(admin
 
 @pytest.mark.django_db(transaction=True)
 def test_extension_sync_reuses_persona_case(client, api_headers):
+    Persona.objects.filter(name__in=["Default", "Anonymous"]).delete()
     original = Persona.objects.create(name="personal", config={"TIMEOUT": 37})
     response = api_client_request(
         client,
@@ -116,6 +175,10 @@ def test_extension_sync_reuses_persona_case(client, api_headers):
 
 @pytest.mark.django_db(transaction=True)
 def test_admin_duplicate_name_identifies_existing_record_and_directory(admin_client, admin_user):
+    # Transactional tests flush seeded rows between cases. Exercise the same
+    # two profiles whether this case runs first on a worker or after a flush.
+    Persona.objects.filter(name="Default").delete()
+    anonymous = Persona.get_or_create_named("Anonymous", defaults={"config": {"PERMISSIONS": "public"}})
     original = Persona.objects.create(name="personal", created_by=admin_user)
     original.ensure_dirs()
     response = admin_client.post(
@@ -133,7 +196,7 @@ def test_admin_duplicate_name_identifies_existing_record_and_directory(admin_cli
     assert response.status_code == 200
     assert str(original.pk).encode() in response.content
     assert str(original.path).encode() in response.content
-    assert list(Persona.objects.values_list("id", "name")) == [(original.id, "personal")]
+    assert set(Persona.objects.values_list("id", "name")) == {(anonymous.id, "Anonymous"), (original.id, "personal")}
 
 
 @pytest.mark.django_db(transaction=True)
@@ -157,6 +220,7 @@ def test_admin_case_only_edit_preserves_profile_directory(admin_client, admin_us
 
 @pytest.mark.django_db(transaction=True)
 def test_extension_sync_rejects_legacy_case_conflicts_before_writing(client, api_headers):
+    Persona.objects.filter(name__in=["Default", "Anonymous"]).delete()
     # Real rows representing collections created before case-insensitive matching.
     Persona.objects.bulk_create([Persona(name="personal"), Persona(name="PERSONAL")])
     response = api_client_request(
@@ -212,7 +276,7 @@ def test_cli_rejects_case_conflicting_directories_without_mutating(case_sensitiv
     finally:
         stop_server(collection)
     with closing(sqlite3.connect(collection / "index.sqlite3")) as db:
-        assert db.execute("SELECT name FROM personas_persona").fetchall() == [("Default",)]
+        assert db.execute("SELECT name FROM personas_persona ORDER BY name").fetchall() == [("Anonymous",), ("Default",)]
     for name in ("Default", "default"):
         assert (collection / "personas" / name / "chrome_profile" / "Preferences").read_text() == name
 
@@ -226,7 +290,7 @@ def test_cli_adopts_existing_directory_spelling_on_case_sensitive_disk(case_sens
     inode = profile.stat().st_ino
     run_archivebox_cmd(["persona", "create", "PERSONAL"], cwd=collection, check=True)
     with closing(sqlite3.connect(collection / "index.sqlite3")) as db:
-        assert db.execute("SELECT name FROM personas_persona ORDER BY name").fetchall() == [("Default",), ("personal",)]
+        assert db.execute("SELECT name FROM personas_persona ORDER BY name").fetchall() == [("Anonymous",), ("Default",), ("personal",)]
         # A legacy database can disagree with an existing directory's spelling.
         db.execute("UPDATE personas_persona SET name='PERSONAL' WHERE name='personal'")
         db.commit()

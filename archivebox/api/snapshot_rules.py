@@ -1,10 +1,13 @@
 """Evaluate saved searches in the daemon and run ordinary Rule actions."""
 
 import logging
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from django.db import transaction
-from django.db.models import Max
+from django.core.exceptions import ValidationError
+from django.db import DatabaseError, transaction
+from django.db.models import F, Max
+from django.utils import timezone as django_timezone
 from signal_webhooks.settings import webhook_settings
 
 from archivebox.api.models import Rule
@@ -13,17 +16,41 @@ from archivebox.core.models import Snapshot
 from archivebox.core.smart_folders import RuleQuery
 from archivebox.crawls.models import Crawl
 from archivebox.misc.util import validate_url
+from archivebox.misc.db import preview_query_budget, sqlite_immediate_transaction_mode
+from archivebox.api.webhook_actions import bulk_tag_action, apply_tags
 
 logger = logging.getLogger(__name__)
+
+
+# Rules subscribe to existing events and apply actions to search matches.
+# Do not add trigger or filter special cases here. Reuse the lifecycle events
+# in webhook_events and implement comparisons in archivebox.search so the
+# Library, Smart Folders, autocomplete and Rule previews all agree.
+@contextmanager
+def rule_search(rule):
+    # One invalid saved predicate must not suppress unrelated subscriptions.
+    try:
+        with preview_query_budget("default", 8000):
+            yield
+    except (ValidationError, DatabaseError, TimeoutError, ValueError) as error:
+        logger.warning("Rule %s search failed: %s", rule.pk, error)
+        Rule.objects.filter(pk=rule.pk).update(
+            last_failure=django_timezone.now(),
+            num_uses_failed=F("num_uses_failed") + 1,
+            last_response=str(error)[:512],
+        )
 
 
 def matching_snapshots(rule, candidates, compiler=None):
     if rule.signal == "CAPTURE_COMPLETED" and rule.ref == "archivebox.core.models.Snapshot":
         candidates = candidates.filter(status=Snapshot.StatusChoices.SEALED, retry_at=None)
     if rule.query:
-        if rule.actions[0].get("periodic"):
+        if rule.signal == "PERIODIC":
             candidates = candidates.exclude(crawl__status="paused").exclude(status=Snapshot.DELETING_STATE)
-        return candidates.filter((compiler or RuleQuery()).compile({"query": rule.query}))
+        candidates = candidates.filter((compiler or RuleQuery()).compile({"query": rule.query}))
+        # Look up a candidate's own tags instead of rebuilding a growing list
+        # of every tagged snapshot for each batch.
+        candidates.query._archivebox_candidate_row = True
     return candidates
 
 
@@ -60,9 +87,7 @@ def outputs_idle(snapshot):
 
 def tick(seen, cursor=None, *, active_ids=None):
     """Check one page on the scheduler's maintenance pass, or just its active tasks."""
-    rules = Rule.objects.filter(ref="archivebox.core.models.Snapshot", enabled=True, actions__0__periodic=True)
-    if active_ids is not None:
-        rules = rules.filter(signal="UPDATE")
+    rules = Rule.objects.filter(ref="archivebox.core.models.Snapshot", enabled=True, signal="PERIODIC")
     if not (subscriptions := list(rules)):
         return None
     page = Snapshot.objects.order_by("pk")
@@ -74,11 +99,26 @@ def tick(seen, cursor=None, *, active_ids=None):
     compiler = RuleQuery()
     pending = {}
     for rule in subscriptions:
-        matches = matching_snapshots(rule, Snapshot.objects.filter(pk__in=ids), compiler)
-        for pk in matches.order_by().values_list("pk", flat=True):
-            if (rule.pk, pk) not in seen:
-                pending.setdefault((pk, rule.signal), []).append(rule)
-    for (pk, signal), hooks in pending.items():
+        with rule_search(rule):
+            matches = matching_snapshots(rule, Snapshot.objects.filter(pk__in=ids), compiler)
+            for pk in matches.order_by().values_list("pk", flat=True):
+                if (rule.pk, pk) not in seen:
+                    pending.setdefault(pk, []).append(rule)
+    # Only independent tag writes commute. When rules overlap, preserve the
+    # ordered per-event delivery below, including stop_processing.
+    if pending:
+        single = next(iter(pending.values()))[0]
+        if (action := bulk_tag_action(single)) and all(hooks == [single] for hooks in pending.values()):
+            keys = list(pending)
+            with sqlite_immediate_transaction_mode("default"), transaction.atomic():
+                if Rule.objects.filter(pk=single.pk, enabled=True, updated=single.updated).exists():
+                    current = matching_snapshots(single, Snapshot.objects.filter(pk__in=keys), compiler)
+                    selected_ids = list(current.order_by().values_list("pk", flat=True))
+                    if selected_ids:
+                        apply_tags(single, action, selected_ids)
+                        seen.update((single.pk, pk) for pk in selected_ids)
+            return ids[-1] if len(ids) == 1024 else None
+    for pk, hooks in pending.items():
         item = Snapshot.objects.select_related("crawl").defer("crawl__urls").filter(pk=pk).first()
         if not item:
             continue
@@ -98,7 +138,7 @@ def tick(seen, cursor=None, *, active_ids=None):
         ]
         if selected:
             seen.update((rule.pk, pk) for rule in selected)
-            deliver_webhooks(item, webhook_settings.SERIALIZER(item), signal, subscriptions=selected)
+            deliver_webhooks(item, webhook_settings.SERIALIZER(item), "PERIODIC", subscriptions=selected)
     return ids[-1] if len(ids) == 1024 else None
 
 
@@ -138,5 +178,10 @@ def new_crawl(snapshot, action, payload):
         # The chosen seed already exists. ONLY_NEW still applies to links
         # discovered by this crawl, just as it does for scheduled discovery.
         seed = Snapshot.objects.create(crawl=crawl, url=url, folder_id=snapshot.folder_id, config=overrides, notes=snapshot.notes)
-        seed.add_tag_ids(snapshot.tags.values_list("pk", flat=True))
+        inherited = snapshot.tags.all()
+        # Existing collections already have the periodic Python action saved.
+        # Filter here so those scripts also get clean retries without rewrites.
+        if payload["event"] == "PERIODIC" and action.get("tags") == "retry":
+            inherited = inherited.exclude(pk__in=snapshot.retry_tag_ids(tags))
+        seed.add_tag_ids(inherited.values_list("pk", flat=True))
     return {"crawl_id": str(crawl.pk), "snapshot_id": str(seed.pk)}

@@ -10,6 +10,8 @@ from asgiref.sync import iscoroutinefunction, sync_to_async
 from django.conf import settings
 from django.contrib.auth.middleware import RemoteUserMiddleware
 from django.contrib.auth.models import AnonymousUser
+from django.contrib.sessions.backends.signed_cookies import SessionStore as SignedCookieSession
+from django.contrib.sessions.middleware import SessionMiddleware
 from django.core.exceptions import DisallowedHost, ImproperlyConfigured
 from django.http import HttpResponseForbidden
 from django.http.request import MediaType
@@ -73,6 +75,103 @@ def HealthCheckMiddleware(get_response):
             return get_response(request)
 
     return middleware
+
+
+def _has_signed_session(request):
+    # Django's DB keys are alphanumeric. This only selects the backend.
+    # Django still verifies the signature before loading any session data.
+    return ":" in request.COOKIES.get(settings.SESSION_COOKIE_NAME, "")
+
+
+class MigrationMiddleware:
+    message = "Some actions disabled during maintenance."
+    session_paths = {
+        "/admin/login/",
+        "/admin/logout/",
+        "/accounts/login/",
+        "/accounts/logout/",
+    }
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+        self.cached = (float("-inf"), False)
+
+    def __call__(self, request):
+        from time import monotonic
+
+        from django.db import DatabaseError
+        from archivebox.misc.db import collection_read_only, read_only_connection
+
+        # Replay can issue hundreds of reads per page. Allow a short delay for
+        # the banner, but recheck submissions and GETs that can create captures.
+        read = request.method in READ_ONLY_METHODS
+        checked, read_only = self.cached
+        now = monotonic()
+        ready = request.path_info == "/ready/" and request.method in ("GET", "HEAD")
+        # A peer may have issued a maintenance login since our last check.
+        # Recheck before discarding its cookie on the first redirect.
+        if (
+            ready
+            or not read
+            or request.path_info.startswith(("/web/", "/admin/core/snapshot/replay-auth/"))
+            or now - checked >= 1
+            or (not read_only and _has_signed_session(request))
+        ):
+            try:
+                read_only = collection_read_only()
+            except (DatabaseError, OSError):
+                return self.unavailable(request)
+            self.cached = now, read_only
+        if ready:
+            return self.unavailable(request) if read_only else HealthCheckView.as_view()(request)
+        if not read_only:
+            return self.get_response(request)
+
+        request.migration_warning = self.message
+        session = request.method == "POST" and request.path_info in self.session_paths
+        if not (read or session):
+            return self.unavailable(request)
+        # Login still runs through CSRF, authentication and the DB write guard.
+        with read_only_connection():
+            response = self.get_response(request)
+        response["Cache-Control"] = "no-store"
+        return response
+
+    def process_exception(self, request, exception):
+        from django.db import DatabaseError
+
+        # An incompatible column can prevent even a read from rendering.
+        if getattr(request, "migration_warning", "") and isinstance(exception, DatabaseError):
+            return self.unavailable(request)
+
+    @classmethod
+    def unavailable(cls, request):
+        from django.http import HttpResponse, JsonResponse
+
+        detail = f"[READ-ONLY] {cls.message}"
+        if request.path.startswith("/api/"):
+            response = JsonResponse({"detail": detail}, status=503)
+        else:
+            response = HttpResponse(detail, content_type="text/plain", status=503)
+        response["Retry-After"] = "5"
+        response["Cache-Control"] = "no-store"
+        return response
+
+
+class ArchiveBoxSessionMiddleware(SessionMiddleware):
+    def process_request(self, request):
+        key = request.COOKIES.get(settings.SESSION_COOKIE_NAME, "")
+        # Even an unrelated django_session insert can invalidate a migrator's
+        # SQLite read snapshot. Keep existing DB sessions readable, but use
+        # Django's signed cookies for new logins only while read-only. A
+        # writable node must never accept these as a normal login.
+        signed = _has_signed_session(request)
+        if getattr(request, "migration_warning", "") and (signed or not key or request.method == "POST"):
+            request.session = SignedCookieSession(key if signed else None)
+        elif signed:
+            request.session = self.SessionStore()
+        else:
+            super().process_request(request)
 
 
 def _admin_login_hint_cookie_domain(config) -> str | None:
@@ -284,6 +383,15 @@ def CacheControlMiddleware(get_response):
             # Keep raw artifacts' policy intact; these are crawler hints only.
             response["X-Robots-Tag"] = ", ".join(filter(None, (response.get("X-Robots-Tag"), "noindex, follow")))
 
+        # A shared record can be revoked while the browser still has an
+        # immutable copy. Require a fresh permission check before reusing it.
+        if getattr(request, "archivebox_cache_policy", None) == "private" and (
+            getattr(request, "archivebox_revalidate_replay", False) or (request.user.is_authenticated and not request.user.is_superuser)
+        ):
+            response["Cache-Control"] = "private, no-store"
+            patch_vary_headers(response, ("Cookie", "Authorization"))
+            return response
+
         static_asset = (
             (request.path.startswith("/static/") or request.path == "/favicon.ico")
             and response.status_code in (200, 206, 304)
@@ -350,6 +458,20 @@ def ServerSecurityModeMiddleware(get_response):
                         )
                     )
                 )
+                # Before BASE_URL is set, allow same-origin shortcut forms
+                # on the login host. Both views verify CSRF. A guest can only
+                # pick a login destination on /web/, never submit a capture.
+                if (
+                    not base_config.BASE_URL
+                    and base_config.SERVER_SECURITY_MODE == "safe-onedomain-nojsreplay"
+                    and request.method == "POST"
+                    and request.headers.get("Origin") == f"{request.scheme}://{request.get_host()}"
+                    and (
+                        (request.path == "/add/" and request.user.is_authenticated and "savepagenow" in request.POST)
+                        or (request.path.startswith("/web/") and not request.user.is_authenticated and "save_as" in request.POST)
+                    )
+                ):
+                    control_hosts.add(request_host)
                 if control_hosts and request_host not in control_hosts and not first_run_setup_request:
                     return HttpResponseForbidden("ArchiveBox is running with the control plane disabled on this host.")
 
@@ -430,7 +552,7 @@ def HostRoutingMiddleware(get_response):
             # Keep it on the replay path instead of cycling through the admin host.
             and not SNAPSHOT_PATH_RE.match(request.path)
         ):
-            add_should_redirect = not config.PUBLIC_ADD_VIEW and (request.path == "/add" or request.path.startswith("/add/"))
+            add_should_redirect = request.path == "/add" or request.path.startswith("/add/")
             if (
                 request.path == "/admin"
                 or request.path.startswith("/admin/")

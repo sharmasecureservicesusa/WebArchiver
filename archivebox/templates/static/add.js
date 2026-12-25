@@ -86,56 +86,21 @@
         const title = column.querySelector('.url-filter-label').textContent.trim();
         const widget = column.querySelector('.config-url-rules');
         const raw = widget.querySelector('.config-rule-raw');
-        const builder = widget.querySelector('.config-rule-builder');
-        const regex = editor.querySelector('.regex-panel');
-        const tablist = editor.querySelector('[role="tablist"]');
-        const tabs = [...tablist.children];
         editor.querySelector('.url-filter-label').textContent = title;
         ruleSummaries[raw.name] = editor.querySelector('.rule-summary');
-        tablist.setAttribute('aria-label', title);
-        raw.setAttribute('aria-label', title + ' regex rules');
-        const caption = widget.querySelector('.config-rule-caption');
-        caption.textContent = 'One regex or domain per line.';
-        regex.append(raw, caption);
-        builder.after(regex);
-        widget.prepend(tablist);
-        // The shared control includes its stylesheet alongside the inputs.
+        widget.querySelector('[role="tablist"]').setAttribute('aria-label', title);
+        widget.querySelector('[data-rule-regex]').setAttribute('aria-label', title + ' regex rules');
         column.querySelector('.url-filter-label-row').remove();
         editor.append(...column.children);
         column.replaceWith(editor);
         if (raw.name === 'url_filters_denylist') editor.querySelector('summary').append(filterHelp);
-
-        const panels = [builder, regex];
-        function selectTab(index) {
-            tabs.forEach((tab, i) => {
-                tab.setAttribute('aria-selected', String(i === index));
-                tab.tabIndex = i === index ? 0 : -1;
-                panels[i].hidden = i !== index;
-            });
-        }
-        tabs.forEach((tab, i) => {
-            const panel = panels[i];
-            panel.id = raw.id + (i ? '_regex' : '_normal');
-            tab.id = panel.id + '_tab';
-            tab.setAttribute('aria-controls', panel.id);
-            panel.setAttribute('role', 'tabpanel');
-            panel.setAttribute('aria-labelledby', tab.id);
-            tab.addEventListener('click', () => selectTab(i));
-            tab.addEventListener('keydown', event => {
-                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-                event.preventDefault();
-                const next = event.key === 'Home' ? 0 : event.key === 'End' ? 1 : 1 - i;
-                selectTab(next);
-                tabs[next].focus();
-            });
-        });
-        // A rejected pattern is editable in the Regex tab, including when the
-        // user had closed the editor before submitting.
         const invalid = form.querySelector('.url-filters-field .error')?.textContent.includes(raw.dataset.configKey);
         editor.open = Boolean(invalid);
-        // The rule composer endpoint requires a superuser. Public Add can
-        // still enter domains and patterns directly in the named field.
-        selectTab(invalid || !editorTemplate.hasAttribute('data-can-compose') ? 1 : 0);
+        widget.toggleAttribute('data-invalid', Boolean(invalid));
+        if (!editorTemplate.hasAttribute('data-can-compose')) {
+            widget.querySelector('.config-rule-presets').hidden = true;
+            widget.querySelector('.config-rule-defaults').hidden = true;
+        }
     }
 
     const savePages = document.getElementById('save-pages');
@@ -159,7 +124,7 @@
     }
     importURLs.addEventListener('click', () => showImport(true));
     savePages.addEventListener('click', () => showImport(false));
-    document.getElementById('follow-links').addEventListener('click', () => {
+    document.getElementById('crawl-follow-links').addEventListener('click', () => {
         showImport(false);
         if (wholeDomain.ariaPressed === 'true') {
             crawlLimits.open = true;
@@ -240,6 +205,7 @@
         url_filters_only_new: 'ONLY_NEW',
     };
     const initialPersona = personaSelect?.value || '';
+    form.dataset.defaultDenylist = embeddedPersona(initialPersona)?.effective_config.DEFAULT_URL_DENYLIST ?? '';
     let appliedPersona = initialPersona;
     let personaRequest = null;
     let lockedPersonaControls = [];
@@ -472,6 +438,7 @@
 
     function applyPersonaConfig(personaName, {config, effective_config: effectiveConfig, binary_urls: binaryUrls}) {
         appliedPersona = personaName;
+        form.dataset.defaultDenylist = effectiveConfig.DEFAULT_URL_DENYLIST ?? '';
         updatePersonaButtonHighlights(personaName);
         const concurrencyInput = document.querySelector('input[name="crawl_max_concurrent_snapshots"]');
         const concurrencyValue = effectiveConfig.CRAWL_MAX_CONCURRENT_SNAPSHOTS;
@@ -512,6 +479,7 @@
             const inherited = input.value === input.defaultValue;
             input.defaultValue = overrides[key] || '';
             if (inherited) input.value = input.defaultValue;
+            input.dispatchEvent(new Event('change'));
             delete overrides[key];
             // Preserve drafts and avoid copying machine defaults over them.
             delete pluginValues[key];
@@ -693,12 +661,18 @@
         }
     }
 
-    function getFilterState(url) {
+    function getFilterState(url, presets) {
+        const matches = pattern => pattern.startsWith('preset:') ? presets?.includes(pattern) : patternMatchesURL(url, pattern);
+        // Inherited rules are edited on the machine or persona, never copied
+        // into the crawl's additional exclusions.
+        if (splitFilterPatterns(form.dataset.defaultDenylist).some(matches)) {
+            return {status: 'denied', message: 'Matches an exclusion.', inherited: true};
+        }
         const allowPatterns = splitFilterPatterns(form.elements.url_filters_allowlist.value);
         const denyPatterns = splitFilterPatterns(form.elements.url_filters_denylist.value);
 
-        const matchedDenyPattern = denyPatterns.find(pattern => patternMatchesURL(url, pattern));
-        const matchedAllowPattern = allowPatterns.find(pattern => patternMatchesURL(url, pattern));
+        const matchedDenyPattern = denyPatterns.find(matches);
+        const matchedAllowPattern = allowPatterns.find(matches);
         if (matchedDenyPattern) {
             return {
                 status: 'denied',
@@ -968,7 +942,7 @@
             // A custom rule can cover many pages. Let the user inspect the
             // specific match before changing which other pages are excluded.
             const customExclusion = match.filter.status === 'denied' && !excluded.length;
-            const controlsHTML = customExclusion
+            const controlsHTML = match.filter.inherited ? '' : customExclusion
                 ? `<button type="button" class="detected-url-toggle-btn" data-edit-exclusion="${escapeHTML(match.filter.pattern).replaceAll('"', '&quot;')}">Edit exclusion</button>`
                 : (excluded.length ? excluded : controls).map(control => {
                     const title = filtered ? 'Add ' + control.label + ' to crawl scope' : control.active ? control.titleRemove : control.titleAdd;
@@ -1037,6 +1011,23 @@
     let originalPreviewFile;
     let previewResult;
     let previewQueued = false;
+    let presetRequest;
+    async function previewPresets(urls, signal) {
+        // Reuse the authenticated Test URLs matcher for the bounded preview.
+        // This keeps the host lists, route regexes and SHA-256 handling in sync
+        // even when Web Crypto isn't available on an HTTP installation.
+        const patterns = [form.dataset.defaultDenylist, form.elements.url_filters_allowlist.value, form.elements.url_filters_denylist.value];
+        const presets = splitFilterPatterns(patterns.join('\n')).filter(pattern => pattern.startsWith('preset:'));
+        if (!urls.length || !presets.length || !editorTemplate.hasAttribute('data-can-compose')) return;
+        const response = await fetch(filterGrid.querySelector('.config-url-rules').dataset.previewUrl, {
+            method: 'POST', signal,
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': form.elements.csrfmiddlewaretoken.value},
+            body: JSON.stringify({urls: urls.join('\n'), allowlist: presets.join('\n'), default_denylist: ''}),
+        });
+        if (!response.ok) throw new Error('Unable to preview presets.');
+        const data = await response.json();
+        return new Map(data.results.map(row => [row.url, row.allow_matches]));
+    }
     function queueURLPreview() {
         // A persona, URL filter, or restored form can update several inputs together.
         // Render their final values once, before the browser's next paint.
@@ -1046,6 +1037,8 @@
     }
     async function updateURLPreview() {
         previewQueued = false;
+        presetRequest?.abort();
+        const {signal} = presetRequest = new AbortController();
         // Previewing partial uploads competes with the workbook request needed to finish reading them.
         // Appending plain sitemap URLs would invalidate JSON or CSV imports.
         wholeDomain.disabled = true;
@@ -1095,11 +1088,24 @@
             ? parsed.urls.map(url => ({url}))
             : extractURLs(previewText, 101).filter(match => text.length <= 50000 || match.end < previewText.length);
         const truncated = text.length > 50000 || previewMatches.length > 100;
-        const matches = previewMatches.slice(0, 100).map((match, index) => ({
+        if (signal.aborted) return;
+        const visible = previewMatches.slice(0, 100);
+        let presetMatches;
+        try {
+            presetMatches = await previewPresets(visible.map(match => match.url), signal);
+        } catch {
+            if (signal.aborted) return;
+            urlCounter.textContent = 'Unable to preview presets.';
+            urlHighlightLayer.replaceChildren();
+            detectedURLsList.replaceChildren();
+            return;
+        }
+        if (signal.aborted) return;
+        const matches = visible.map((match, index) => ({
             ...match,
             number: index + 1,
             colorIndex: index % urlPalette.length,
-            filter: getFilterState(match.url),
+            filter: getFilterState(match.url, presetMatches?.get(match.url)),
         }));
         const uniqueMatches = dedupeMatchesForFilterView(matches);
         const limitedMatches = applyMaxURLsLimit(uniqueMatches);
@@ -1265,15 +1271,21 @@
         if (button.dataset.editExclusion) {
             const editor = field.closest('.url-filters-column');
             crawlLimits.open = editor.open = true;
+            if (button.dataset.editExclusion.startsWith('preset:')) {
+                const key = button.dataset.editExclusion.slice('preset:'.length);
+                editor.querySelector('[data-preset="' + CSS.escape(key) + '"]')?.focus();
+                return;
+            }
             editor.querySelector('[aria-controls="' + field.id + '_regex"]').click();
+            const regex = editor.querySelector('[data-rule-regex]');
             // WebKit can focus the newly expanded textarea without scrolling
             // it into view. Keep the match above the fixed Save pages button.
-            field.focus({preventScroll: true});
-            field.scrollIntoView({block: 'center'});
+            regex.focus({preventScroll: true});
+            regex.scrollIntoView({block: 'center'});
             // Match a complete line so /path doesn't select part of /path/sub.
-            for (const line of field.value.matchAll(/[^\n]+/g)) {
+            for (const line of regex.value.matchAll(/[^\n]+/g)) {
                 if (line[0].trim() === button.dataset.editExclusion) {
-                    field.setSelectionRange(line.index, line.index + line[0].length);
+                    regex.setSelectionRange(line.index, line.index + line[0].length);
                     break;
                 }
             }
@@ -1406,7 +1418,7 @@
         if (applyingPluginPreset || restoringFormState || personaRequest) return;
         const state = {version: 2, persona: preferredPersona};
         document.querySelectorAll('#add-form input, #add-form textarea, #add-form select').forEach(el => {
-            if (el.name === 'csrfmiddlewaretoken' || el.name === 'url' || el === personaSelect) return;
+            if (!el.name || el.name === 'csrfmiddlewaretoken' || el.name === 'url' || el === personaSelect) return;
             if (initialLimits.get(el) === el.value) return;
             if (Object.hasOwn(ruleSummaries, el.name) && el.value === el.defaultValue) return;
             if (el.name === 'config' || el.name.startsWith('plugin_config__') || el.closest('#id_config_container')) return;
@@ -1586,7 +1598,7 @@
             filters.push(include ? `${count} scope ${rules}` : `${count} exclusion${count === 1 ? '' : 's'}`);
             // A domain is useful at a glance. Long generated expressions belong
             // in the Regex tab and must never be rewritten from their summary.
-            const domain = patterns.find(isSimpleFilterPattern);
+            const domain = patterns.find(pattern => !pattern.startsWith('preset:') && isSimpleFilterPattern(pattern));
             summary.textContent = domain ? domain + (count > 1 ? ` +${count - 1}` : '') : `${count} ${rules}`;
         }
         document.getElementById('filter-summary').textContent = filters.join(' · ');

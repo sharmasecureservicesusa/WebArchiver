@@ -23,20 +23,24 @@ from django.utils import timezone
 from archivebox.tests.conftest import ADMIN_TEST_HOST
 from archivebox.tests.conftest import cli_env, resolve_abxpkg_binary_env, resolve_abxpkg_chrome_env, run_archivebox_cmd
 from archivebox.tests.test_archive_result_service import _run_shipped_snapshot_hook
+from archivebox.tests.test_crawl_memory_admission import fresh_memory_history as fresh_memory_history
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
 
-def test_live_progress_keeps_surviving_snapshot_cards_after_adjacent_rows_finish(live_server, browser_runtime, admin_user, crawl):
+def test_live_progress_keeps_surviving_snapshot_cards_after_adjacent_rows_finish(live_server, browser_runtime, admin_user, crawl, tmp_path):
     from concurrent.futures import ThreadPoolExecutor
+    from threading import enumerate as threads
     from urllib.parse import urlsplit
 
+    from django.core.cache import caches
     from django.db import connections
     from playwright.sync_api import expect, sync_playwright
 
-    from archivebox.core.models import Snapshot
+    from archivebox.core.models import ArchiveResult, Snapshot
     from archivebox.crawls.models import Crawl
     from archivebox.machine.models import Machine
+    from archivebox.progressmonitor.collection import crawl_summary
 
     port = urlsplit(live_server.url).port
     origin = f"http://admin.archivebox.localhost:{port}"
@@ -59,6 +63,21 @@ def test_live_progress_keeps_surviving_snapshot_cards_after_adjacent_rows_finish
     snapshots.sort(key=lambda snapshot: snapshot.id)
     deleted = [snapshot.id for snapshot in snapshots[1:3]]
     surviving = [str(snapshot.id) for snapshot in snapshots[:1] + snapshots[3:]]
+
+    # Start with a sampled failure. Otherwise the initial zero and the
+    # two newly sealed cards race the independent tree and totals refreshes.
+    failed = Snapshot.objects.create(crawl=crawl, url="https://www.postgresql.org/docs/", status="sealed", downloaded_at=now)
+    navigation = ArchiveResult.objects.create(
+        snapshot=failed,
+        plugin="chrome",
+        hook_name="on_Snapshot__30_chrome_navigate",
+        status="failed",
+    )
+    crawl_summary(crawl.pk, completed=1)
+    for thread in threads():
+        if thread.name == "crawl-summary":
+            thread.join(timeout=10)
+    assert crawl_summary(crawl.pk)["failed"] == 1
 
     def seal_finished_snapshots():
         try:
@@ -96,6 +115,38 @@ def test_live_progress_keeps_surviving_snapshot_cards_after_adjacent_rows_finish
         expect(rows.locator(".snapshot-queued-icon")).to_have_count(3)
         expect(rows.locator(".status-badge.queued")).to_have_count(3)
         expect(rows.locator(".cancel-item-btn")).to_have_count(3)
+        failures = page.locator("#crawl-tree .crawl-badge.failed")
+        expect(failures).to_have_text("1")
+        # A cold worker must not erase the badge. A sampled zero after a
+        # successful retry must clear it, even if the sealed total is unchanged.
+        with page.expect_response(lambda r: urlsplit(r.url).path == "/progress.json" and "tree=0" not in r.url) as cold:
+            caches["progress"].clear()
+            caches["default"].clear()
+        assert cold.value.json()["active_crawls"][0]["failed_snapshots"] is None
+        page.evaluate("() => new Promise(requestAnimationFrame)")
+        expect(failures).to_have_text("1")
+        page.locator("#crawl-tree .crawl-stats").first.screenshot(path=str(tmp_path / "failure-count.png"))
+
+        def finish_retry():
+            try:
+                return ArchiveResult.objects.filter(pk=navigation.pk).update(status="succeeded")
+            finally:
+                connections.close_all()
+
+        assert writer.submit(finish_retry).result() == 1
+        caches["progress"].clear()
+        expect(failures).to_have_count(0, timeout=10000)
+        with page.expect_response(lambda response: response.request.method == "PATCH") as patch:
+            rows.first.locator(".cancel-item-btn").click()
+        assert patch.value.ok, patch.value.status
+        expect(rows).to_have_count(2)
+        # The last poll must clear even the final card, when there's no
+        # subsequent crawl to replace the tree.
+        with page.expect_response(lambda response: response.request.method == "PATCH") as patch:
+            page.locator('button[data-cancel-type="crawl"]').click()
+        assert patch.value.ok, patch.value.status
+        expect(rows).to_have_count(0)
+        expect(page.locator("#crawl-tree .crawl-item")).to_have_count(0)
         browser.close()
 
 
@@ -116,7 +167,12 @@ def test_live_progress_reports_finished_browser_while_snapshot_processing_contin
     from archivebox.core.models import ArchiveResult, Snapshot
     from archivebox.crawls.models import Crawl
     from archivebox.machine.models import Machine
+    from archivebox.plugins.discovery import get_enabled_plugins, get_plugin_catalog
 
+    # An empty PLUGINS setting selects the enabled defaults. The one
+    # browser result is only the first of those planned hooks.
+    planned = len(get_plugin_catalog().hooks("Snapshot", names=get_enabled_plugins(config=crawl.config)))
+    assert planned > 1
     port = urlsplit(live_server.url).port
     origin = f"http://admin.archivebox.localhost:{port}"
     machine = Machine.current()
@@ -166,10 +222,82 @@ def test_live_progress_reports_finished_browser_while_snapshot_processing_contin
         writer.submit(finish_browser).result(timeout=10)
         expect(pane.locator(".screencast-placeholder-title")).to_have_text("Browser finished")
         expect(pane.locator(".screencast-url")).to_have_text(snapshot.url)
+        card = page.locator(f'.snapshot-item[data-snapshot-id="{snapshot.pk}"]')
+        # A crawl starts with one URL and often returns to one as siblings
+        # finish. The hook grid should only open on an explicit choice.
+        disclosure = card.locator(".snapshot-toggle")
+        expect(disclosure).to_have_attribute("aria-expanded", "false")
+        expect(card.locator(".extractor-list")).to_have_count(0)
+        expect(card.locator(".hook-progress")).to_have_text(f"1/{planned}")
+        disclosure.press("Enter")
+        expect(disclosure).to_have_attribute("aria-expanded", "true")
+        expect(card.locator(".snapshot-meta")).to_contain_text(f"1/{planned} extractors")
+        expect(card).to_have_attribute("data-status", "started")
+        expect(card.locator(".status-badge.started")).to_have_count(0)
+        page.set_viewport_size({"width": 390, "height": 844})
+        expect(card.locator(".snapshot-meta")).to_be_hidden()
+        expect(card.locator(".snapshot-progress .progress-bar-container")).to_be_visible()
+        page.set_viewport_size({"width": 1440, "height": 900})
+        expect(card.locator(".snapshot-meta")).to_be_visible()
         expect(pane.locator(".screencast-frame")).not_to_have_attribute("href", f"/admin/crawls/crawl/{crawl.pk}/change/")
+
+        def fail_navigation():
+            try:
+                for plugin, hook, error in (
+                    ("chrome", "30_chrome_navigate", "Error: net::ERR_NAME_NOT_RESOLVED"),
+                    ("screenshot", "50_screenshot", "Error: Error: net::ERR_NAME_NOT_RESOLVED"),
+                    ("dom", "53_dom", "Source navigation failed"),
+                    ("wget", "20_wget", "wget failed (exit=4)"),
+                ):
+                    ArchiveResult.objects.create(
+                        snapshot=snapshot,
+                        plugin=plugin,
+                        hook_name=f"on_Snapshot__{hook}",
+                        status=ArchiveResult.StatusChoices.FAILED,
+                        output_str=error,
+                        start_ts=now,
+                        end_ts=timezone.now(),
+                    )
+            finally:
+                connections.close_all()
+
+        writer.submit(fail_navigation).result(timeout=10)
+        expect(card.locator(".snapshot-meta")).to_contain_text("Page load failed · ERR_NAME_NOT_RESOLVED")
+        expect(card.locator(".snapshot-meta")).to_contain_text("4 failed")
+        expect(card.locator(".extractor-badge.failed")).to_have_count(4)
+        expect(card.locator(".extractor-badge.failed.dependent")).to_have_count(2)
+        expect(card.locator(".extractor-badge.failed.dependent").first).to_have_attribute("title", re.compile("ERR_NAME_NOT_RESOLVED"))
+        assert card.locator(".extractor-badge").evaluate_all("badges => badges.every(badge => badge.offsetHeight === 18)")
+        disclosure.click()
+        expect(disclosure).to_have_attribute("aria-expanded", "false")
+
+        def add_parallel_snapshot():
+            try:
+                return Snapshot.objects.create(
+                    crawl=crawl,
+                    url="https://archivebox.io/",
+                    depth=1,
+                    status=Snapshot.StatusChoices.STARTED,
+                    retry_at=timezone.now() + timedelta(minutes=5),
+                )
+            finally:
+                connections.close_all()
+
+        other = writer.submit(add_parallel_snapshot).result(timeout=10)
+        expect(page.locator(".snapshot-toggle")).to_have_count(2)
+        expect(card.locator(".extractor-list")).to_have_count(0)
+        expect(card.locator(".snapshot-toggle")).to_contain_text("ERR_NAME_NOT_RESOLVED")
+        expect(page.locator(".crawl-stats .done")).to_have_text("0/2")
+        expect(page.locator(".crawl-stats")).not_to_contain_text("waiting")
+        expect(page.locator(".crawl-stats .failed")).to_have_count(0)
+        card.locator(".snapshot-toggle").click()
+        expect(card.locator(".extractor-badge.failed")).to_have_count(4)
+        expect(page.locator(f'.snapshot-item[data-snapshot-id="{other.pk}"] .snapshot-toggle')).to_contain_text("Depth 1")
+        writer.submit(other.seal).result(timeout=10)
         writer.submit(finish_snapshot).result(timeout=10)
         expect(pane.locator(".screencast-placeholder-title")).to_have_text("Waiting for capture")
-        expect(pane.locator(".screencast-url")).to_have_text(f"Crawl #{str(crawl.pk)[-8:]}")
+        expect(pane.locator(".screencast-url")).to_have_text("Crawl Job: example.com, example.org")
+        expect(pane.locator(".screencast-url")).to_have_attribute("href", f"/admin/crawls/crawl/{crawl.pk}/change/")
         browser.close()
 
 
@@ -196,6 +324,10 @@ def painted_http_server():
             """
             if self.path in ("/?capture=1", "/?capture=2"):
                 index = self.path[-1]
+                if index == "1":
+                    # A render-blocking stylesheet keeps the first Chrome
+                    # surface blank while the other tab can already paint.
+                    body = body.replace(b"</head>", b'<link rel="stylesheet" href="/pending-image/1"></head>')
                 body = body.replace(b"</body>", f'<img src="/pending-image/{index}" alt=""></body>'.encode())
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -307,7 +439,92 @@ def real_crawl_setup_process(snapshot, cached_abxpkg_lib_dir):
     return process
 
 
+def save_favicon(snapshot, filename="favicon.ico"):
+    from shutil import copyfile
+
+    from archivebox.core.models import ArchiveResult
+
+    icon = Path(snapshot.output_dir) / "favicon/favicon.ico"
+    icon.parent.mkdir(parents=True, exist_ok=True)
+    copyfile(Path(__file__).parents[1] / "templates/static" / filename, icon)
+    now = timezone.now()
+    ArchiveResult.objects.create(
+        snapshot=snapshot,
+        plugin="favicon",
+        hook_name="on_Snapshot__37_favicon.finite.bg.py",
+        status=ArchiveResult.StatusChoices.SUCCEEDED,
+        start_ts=now,
+        end_ts=now,
+        output_files={"favicon.ico": {"size": icon.stat().st_size, "mimetype": "image/x-icon"}},
+    )
+    return icon
+
+
 class TestLiveProgressView:
+    def test_live_progress_shared_chrome_setup(self, initialized_archive, painted_http_server, browser_runtime):
+        env = cli_env(ARCHIVEBOX_MACHINE_ID="lemon", ABXPKG_LIB_DIR=str(browser_runtime["lib_dir"]))
+        env.update(resolve_abxpkg_chrome_env(browser_runtime["lib_dir"], env))
+        env.update(
+            CHROME_ISOLATION="crawl",
+            CHROME_HEADLESS="True",
+            CHROME_SANDBOX="False",
+            CHROME_WAIT_FOR="load",
+            CHROME_PAGELOAD_TIMEOUT="90",
+            CHROME_TIMEOUT="90",
+        )
+        runner = run_archivebox_cmd(
+            ["add", "--plugins=chrome,title", f"{painted_http_server.url}?capture=2"],
+            cwd=initialized_archive,
+            env=env,
+            wait=False,
+        )
+        # Keep Chrome alive across polls. Age the real setup rows past
+        # the snapshot history window without waiting ten minutes in CI.
+        check = """
+from datetime import timedelta
+from django.contrib.auth import get_user_model
+from django.test import Client
+from django.utils import timezone
+from archivebox.machine.models import Machine, Process
+from archivebox.crawls.models import Crawl
+crawl = Crawl.objects.get(status="started")
+hooks = Process.objects.filter(pwd=str(crawl.output_dir / "chrome"), process_type="hook")
+launch = hooks.get(status="running", cmd__0__endswith="chrome_launch.daemon.bg.js")
+wait = hooks.get(exit_code=0, cmd__0__endswith="chrome_wait.js")
+local = launch.machine_id == Machine.current().pk
+if local:
+    hooks.update(modified_at=timezone.now() - timedelta(minutes=11))
+client = Client()
+client.force_login(get_user_model().objects.get(is_superuser=True))
+r = client.get("/progress.json", {"expanded_crawl": str(crawl.pk)}, HTTP_HOST="admin.archivebox.localhost:8000")
+assert r.status_code == 200, r.content
+job = next(item for item in r.json()["active_crawls"] if item["id"] == str(crawl.pk))
+setup = {item["label"]: item for item in job["setup_plugins"]}
+assert {"chrome launch", "chrome wait", "chrome kill zombies"} <= setup.keys(), setup
+badge = setup["chrome launch"]
+assert badge["id"] == str(launch.pk) and badge["status"] == "succeeded", badge
+assert "started_at" not in badge and "pid" not in badge, badge
+assert badge["elapsed"] == round((wait.ended_at - launch.started_at).total_seconds(), 1), badge
+assert (job["worker_pid"] is not None) == local
+launch.refresh_from_db()
+assert launch.status == "running"
+print(local)
+"""
+        try:
+            assert painted_http_server.pending_images[1].wait(timeout=60)
+            for node in ("lime", "lemon", "lime"):
+                response = run_archivebox_cmd(
+                    ["manage", "shell", "-c", check],
+                    cwd=initialized_archive,
+                    env={**env, "ARCHIVEBOX_MACHINE_ID": node},
+                )
+                assert response.returncode == 0, response.stderr
+                assert response.stdout.strip().splitlines()[-1] == str(node == "lemon")
+        finally:
+            painted_http_server.release_images.set()
+            runner.communicate(timeout=120)
+        assert runner.returncode == 0, runner.stderr
+
     def test_crawl_badges_use_full_header_width(self, crawl, admin_user, live_server, browser_runtime, real_crawl_setup_process, tmp_path):
         from urllib.parse import urlsplit
 
@@ -375,6 +592,16 @@ class TestLiveProgressView:
                         label.scrollWidth <= label.clientWidth + 1 && label.scrollHeight <= label.clientHeight + 1
                     )""")
                     card.screenshot(path=str(tmp_path / f"crawl-header-{width}.png"))
+                # A progress refresh should never close the settings mid-edit.
+                settings = header.get_by_role("button", name="Crawl settings")
+                persona = header.get_by_role("link", name="Edit persona config: Daily browsing")
+                expect(persona).not_to_be_visible()
+                with page.expect_response(lambda response: urlsplit(response.url).path == "/progress.json"):
+                    settings.click()
+                expect(persona).to_be_visible()
+                expect(persona).to_have_attribute("href", f"/admin/personas/persona/{crawl.persona_id}/change/")
+                settings.press("Enter")
+                expect(persona).not_to_be_visible()
                 print(f"Crawl header screenshots: {tmp_path}")
             finally:
                 browser.close()
@@ -432,6 +659,8 @@ class TestLiveProgressView:
                 ]:
                     page.goto(url)
                     card = page.locator(f'#progress-monitor .snapshot-item[data-snapshot-id="{snapshot.pk}"]')
+                    if surface == "admin":
+                        card.locator(".snapshot-toggle").click()
                     expect(card.locator(".snapshot-info")).to_be_visible()
                     for width in [390, 320, 520, 768, 1280]:
                         page.set_viewport_size({"width": width, "height": 844})
@@ -443,22 +672,28 @@ class TestLiveProgressView:
                             const header = box('.snapshot-header');
                             const title = box('.snapshot-title');
                             const url = box('.snapshot-url');
-                            const status = box('.status-badge');
+                            const progress = box('.snapshot-progress');
                             return {infoWidth: info.width, linkWidth: link.width,
                                 headerHeight: header.height, titleHeight: title.height,
                                 titleLineHeight: parseFloat(getComputedStyle(card.querySelector('.snapshot-title')).lineHeight),
-                                urlHeight: url.height, statusTop: status.top, infoBottom: info.bottom,
+                                urlHeight: url.height, progressTop: progress.top, infoBottom: info.bottom,
+                                started: !!card.querySelector('.status-badge.started'), metaHeight: box('.snapshot-meta').height,
                                 right: card.getBoundingClientRect().right,
                                 overflow: card.scrollWidth - card.clientWidth};
                         }""")
                         assert layout["overflow"] <= 1, layout
                         assert layout["right"] <= width, layout
                         assert layout["headerHeight"] < 160, layout
-                        assert layout["titleHeight"] <= layout["titleLineHeight"] * 2 + 1, layout
+                        assert layout["titleHeight"] <= layout["titleLineHeight"] + 1, layout
+                        assert not layout["started"], layout
                         assert layout["urlHeight"] < 25, layout
                         if width <= 900:
                             assert layout["infoWidth"] >= layout["linkWidth"] - 1, layout
-                            assert layout["statusTop"] >= layout["infoBottom"], layout
+                            assert layout["progressTop"] >= layout["infoBottom"], layout
+                            assert layout["metaHeight"] == 0, layout
+                            assert layout["headerHeight"] <= 72, layout
+                        else:
+                            assert layout["metaHeight"] > 0, layout
                     if surface == "admin":
                         queued_card = page.locator(f'#progress-monitor .snapshot-item[data-snapshot-id="{queued.pk}"]')
                         expect(queued_card).to_be_visible()
@@ -544,6 +779,7 @@ class TestLiveProgressView:
         active_crawl = next(item for item in payload["active_crawls"] if item["id"] == str(crawl.pk))
         assert active_crawl["total_snapshots"] == 1
         assert active_crawl["crawl_output_size"] is None
+        assert active_crawl["failed_snapshots"] is None
         assert active_crawl["crawl_output_size_display"] == "…"
         deadline = time.monotonic() + 5
         while active_crawl["crawl_output_size"] is None and time.monotonic() < deadline:
@@ -552,6 +788,7 @@ class TestLiveProgressView:
             assert response.status_code == 200, response.content
             active_crawl = next(item for item in response.json()["active_crawls"] if item["id"] == str(crawl.pk))
         assert active_crawl["cancelled_snapshots"] == 1
+        assert active_crawl["failed_snapshots"] == 0
         assert active_crawl["crawl_output_size"] == 1234
         assert payload["indexing_queued"] == 1
         assert not any("SUM(" in sql or 'COUNT("core_snapshot"."downloaded_at")' in sql for sql in query_sql)
@@ -574,6 +811,7 @@ class TestLiveProgressView:
                         # Require a status-keyed search, not one planner choice's
                         # index name; a full scan must still fail below.
                         assert re.search(r"SEARCH core_archiveresult USING (?:COVERING )?INDEX \S+ \(status=\?", plan), plan
+                        assert re.search(r"SEARCH core_archiveresult USING (?:COVERING )?INDEX \S+ \(process_id=\?", plan), plan
                         # Interrupted results must be excluded before aggregation,
                         # without reading their old Process rows one at a time.
                         assert "LEFT-JOIN" not in plan, plan
@@ -642,6 +880,61 @@ class TestLiveProgressView:
         assert scoped["total_snapshots"] == 1
         assert scoped["crawl_output_size"] == 9999
         assert scoped["cancelled_snapshots"] == 1
+
+    def test_live_cover_probe_before_page_paints(self, admin_client, snapshot):
+        from archivebox.core.models import Snapshot
+
+        url = reverse("admin:core_snapshot_preview", args=(snapshot.pk,))
+        Snapshot.objects.filter(pk=snapshot.pk).update(status=Snapshot.StatusChoices.STARTED)
+        probe = admin_client.get(url, {"after": timezone.now().timestamp()}, HTTP_HOST=ADMIN_TEST_HOST)
+        assert probe.status_code == 204
+        assert set(probe.headers["Cache-Control"].split(", ")) == {"no-store", "private", "no-cache", "max-age=0", "must-revalidate"}
+        assert admin_client.get(url, HTTP_HOST=ADMIN_TEST_HOST).status_code == 404
+
+    def test_live_progress_keeps_saved_screenshot_after_tab_closes(self, client, admin_user, crawl, snapshot):
+        from shutil import copyfile
+
+        from archivebox.core.models import ArchiveResult, Snapshot
+        from archivebox.crawls.models import Crawl
+
+        Crawl.objects.filter(pk=crawl.pk).update(status=Crawl.StatusChoices.STARTED)
+        Snapshot.objects.filter(pk=snapshot.pk).update(status=Snapshot.StatusChoices.SEALED)
+        image = Path(snapshot.output_dir) / "screenshot/screenshot.png"
+        image.parent.mkdir(parents=True, exist_ok=True)
+        copyfile(Path(__file__).parents[2] / "publicsite/assets/social-card.png", image)
+        icon = save_favicon(snapshot)
+        now = timezone.now()
+        ArchiveResult.objects.create(
+            snapshot=snapshot,
+            plugin="screenshot",
+            status=ArchiveResult.StatusChoices.SUCCEEDED,
+            start_ts=now,
+            end_ts=now,
+            output_files={"screenshot.png": {"size": image.stat().st_size, "mimetype": "image/png"}},
+        )
+        client.force_login(admin_user)
+        query = {"poll": "1", "expanded_crawl": "", "crawl_id": str(crawl.pk)}
+        endpoint = reverse("live_progress")
+        # The same collapsed tree can be cached in both modes as the rate changes.
+        live = client.get(endpoint, query, HTTP_HOST=ADMIN_TEST_HOST).json()
+        assert not live.get("screencasts")
+        saved = client.get(endpoint, {**query, "screenshots": "1"}, HTTP_HOST=ADMIN_TEST_HOST).json()
+        assert saved["active_crawls"][0]["active_snapshots"] == []
+        (tab,) = saved["screencasts"]
+        assert tab["id"] == str(snapshot.pk)
+        assert tab["status"] == Snapshot.StatusChoices.SEALED
+        favicon = client.get(tab["favicon_url"], HTTP_HOST=ADMIN_TEST_HOST)
+        assert favicon.status_code == 200
+        assert b"".join(favicon.streaming_content) == icon.read_bytes()
+        assert tab["loaded_at"] == now.timestamp()
+        assert not tab["screencast_url"]
+        # Opening the same capture in its admin change page must still use
+        # the thumbnail route, which can reach the owner before publication.
+        scoped = client.get(endpoint, {"snapshot_id": str(snapshot.pk), "screenshots": "1"}, HTTP_HOST=ADMIN_TEST_HOST).json()
+        assert scoped["screencasts"][0]["preview_url"] == tab["preview_url"]
+        response = client.get(tab["preview_url"], HTTP_HOST=ADMIN_TEST_HOST)
+        assert response.status_code == 200
+        assert response["Content-Type"].startswith("image/")
 
     @pytest.mark.parametrize("scope", ["collection", "crawl", "snapshot"])
     def test_live_progress_does_not_inspect_archive_files(self, client, admin_user, crawl, snapshot, scope):
@@ -1084,6 +1377,8 @@ class TestLiveProgressView:
             assert active_crawl["screencast_url"].startswith(f"/api/v1/core/snapshot/{snapshot.pk}/screencast.jpg")
             active_snapshot = next(item for item in active_crawl["active_snapshots"] if item["id"] == str(snapshot.pk))
             assert active_snapshot["screencast_url"] == active_crawl["screencast_url"]
+            scoped = client.get("/progress.json", {"snapshot_id": str(snapshot.pk)}, HTTP_HOST=ADMIN_TEST_HOST).json()
+            assert scoped["screencasts"][0]["screencast_url"].split("?")[0] == active_crawl["screencast_url"].split("?")[0]
             image_response = client.get(active_crawl["screencast_url"], HTTP_HOST=ADMIN_TEST_HOST)
             assert image_response.status_code == 200
             assert b"".join(image_response.streaming_content) == frame.read_bytes()
@@ -1112,7 +1407,10 @@ class TestLiveProgressView:
 
     def test_live_progress_keeps_concurrent_snapshot_frames_separate(
         self,
+        fresh_memory_history,
         client,
+        live_server,
+        browser_runtime,
         admin_user,
         crawl,
         painted_http_server,
@@ -1120,8 +1418,12 @@ class TestLiveProgressView:
         tmp_path,
     ):
         import hashlib
+        from concurrent.futures import ThreadPoolExecutor
 
-        import psutil
+        from django.db import connections
+        from PIL import Image
+        from playwright.sync_api import expect, sync_playwright
+        from urllib.parse import urlsplit
 
         from archivebox.config.common import get_config
         from archivebox.core.models import Snapshot
@@ -1131,7 +1433,8 @@ class TestLiveProgressView:
 
         resolve_abxpkg_chrome_env(cached_abxpkg_lib_dir)
         machine = Machine.current()
-        machine.config = {**machine.config, "TMP_DIR": str(tmp_path / "local-runtime")}
+        port = urlsplit(live_server.url).port
+        machine.config = {**machine.config, "TMP_DIR": str(tmp_path / "local-runtime"), "BASE_URL": f"http://archivebox.localhost:{port}"}
         machine.save(update_fields=["config"])
         config = {
             "PLUGINS": "chrome,chrome_screencast",
@@ -1146,18 +1449,20 @@ class TestLiveProgressView:
             "TIMEOUT": 90,
         }
         Crawl.objects.filter(pk=crawl.pk).update(status=Crawl.StatusChoices.STARTED, retry_at=timezone.now(), config=config)
+        # Breadth-first crawls serialize URLs on a host. Reach the same
+        # HTTP barrier via two hosts so both real Chrome tabs can paint.
+        urls = [painted_http_server.url] * 2 + [painted_http_server.url.replace("127.0.0.1", "localhost")]
+        previous = Snapshot.objects.create(crawl=crawl, url=f"{urls[0]}?previous", status=Snapshot.StatusChoices.SEALED)
+        save_favicon(previous, "allauth/github.svg")
         snapshots = [
             Snapshot.objects.create(
                 crawl=crawl,
-                url=f"{painted_http_server.url}?capture={index}",
+                url=f"{url}?capture={index}",
                 config=config,
                 retry_at=timezone.now(),
             )
-            for index in range(3)
+            for index, url in enumerate(urls)
         ]
-        # The first capture must finish even if the runner starts out serial.
-        # The remaining two hold their load events at the HTTP server so
-        # neither can finish while CI is still starting the other.
         frames = [
             get_config(snapshot=snapshot).TMP_DIR
             / "chrome_screencast"
@@ -1169,7 +1474,13 @@ class TestLiveProgressView:
 
         def run_snapshots():
             try:
-                run_crawl(str(crawl.pk), snapshot_ids=[str(item.pk) for item in snapshots])
+                # Parallel admission can start two URLs even with fresh memory
+                # history. Finish the same-host warmup before either browser
+                # can block waiting for its sibling at the HTTP barrier.
+                run_crawl(str(crawl.pk), snapshot_ids=[str(snapshots[0].pk)])
+                snapshots[0].refresh_from_db()
+                assert snapshots[0].status == Snapshot.StatusChoices.SEALED
+                run_crawl(str(crawl.pk), snapshot_ids=[str(item.pk) for item in snapshots[1:]])
             except BaseException as err:
                 errors.append(err)
 
@@ -1181,15 +1492,20 @@ class TestLiveProgressView:
             active = list(zip(snapshots[1:], frames[1:], strict=True))
 
             def both_captures_are_waiting():
-                return all(event.is_set() for event in painted_http_server.pending_images) and all(frame.is_file() for _, frame in active)
+                if not all(event.is_set() for event in painted_http_server.pending_images) or not all(
+                    frame.is_file() for _, frame in active
+                ):
+                    return False
+                with Image.open(frames[2]) as painted:
+                    return any(low != high for low, high in painted.getextrema())
 
             while time.monotonic() < deadline and not both_captures_are_waiting():
                 assert not errors, errors
                 time.sleep(0.1)
             assert both_captures_are_waiting()
-            # Each producer atomically replaces latest.jpg. Pause both real
-            # writers so the response and the later path read observe the same
-            # frame, rather than two valid frames from one live capture.
+            # The HTTP barrier holds two static surfaces. Keep both writers
+            # running: stopping a subprocess can block asyncio's child watcher
+            # in waitpid on macOS until that subprocess exits.
             for snapshot, frame in active:
                 process = Process.objects.get(
                     pwd=str(Path(snapshot.output_dir) / "chrome_screencast"),
@@ -1200,15 +1516,12 @@ class TestLiveProgressView:
                 assert writer is not None
                 assert any("chrome_screencast" in arg for arg in writer.cmdline())
                 writers.append(writer)
-                writer.suspend()
             assert len({writer.pid for writer in writers}) == 2
-            while time.monotonic() < deadline and any(writer.status() != psutil.STATUS_STOPPED for writer in writers):
-                assert not errors, errors
-                time.sleep(0.1)
-            assert all(writer.status() == psutil.STATUS_STOPPED for writer in writers)
-            assert all(frame.read_bytes().startswith(b"\xff\xd8\xff") for _, frame in active)
+            expected = {frame: frame.read_bytes() for _, frame in active}
+            assert all(data.startswith(b"\xff\xd8\xff") for data in expected.values())
+            assert len(set(expected.values())) == 2
             client.force_login(admin_user)
-            response = client.get("/progress.json", HTTP_HOST=ADMIN_TEST_HOST)
+            response = client.get("/progress.json", HTTP_HOST=f"admin.archivebox.localhost:{port}")
             assert response.status_code == 200, response.content
             active_crawl = next(item for item in response.json()["active_crawls"] if item["id"] == str(crawl.pk))
             # Queued rows use the public progress API's compact list form.
@@ -1218,25 +1531,105 @@ class TestLiveProgressView:
                 assert rows[str(snapshot.pk)]["status"] == "started"
                 url = rows[str(snapshot.pk)]["screencast_url"]
                 assert url.split("?")[0] == f"/api/v1/core/snapshot/{snapshot.pk}/screencast.jpg"
-                image = client.get(url, HTTP_HOST=ADMIN_TEST_HOST)
+                image = client.get(url, HTTP_HOST=f"admin.archivebox.localhost:{port}")
                 assert image.status_code == 200
-                assert b"".join(image.streaming_content) == frame.read_bytes()
+                assert b"".join(image.streaming_content) == expected[frame] == frame.read_bytes()
                 urls.append(url)
+            assert all(writer.is_running() for writer in writers)
             assert len(set(urls)) == 2
             assert active_crawl["screencast_url"] in urls
+            # Both tabs have frames, but neither has completed navigation.
+            # Even a busy collection needs an initial frame before screenshots exist.
+            busy = client.get(
+                "/progress.json",
+                {"screenshots": "1", "expanded_crawl": ""},
+                HTTP_HOST=f"admin.archivebox.localhost:{port}",
+            ).json()
+            assert {tab["id"]: tab["screencast_url"].split("?")[0] for tab in busy["screencasts"]} == {
+                str(snapshot.pk): rows[str(snapshot.pk)]["screencast_url"].split("?")[0] for snapshot, _ in active
+            }
+            with Image.open(frames[1]) as blank:
+                assert all(low == high for low, high in blank.getextrema())
+
+            def finish_icon():
+                try:
+                    save_favicon(snapshots[1])
+                finally:
+                    connections.close_all()
+
+            with ThreadPoolExecutor(max_workers=1) as writer_pool, sync_playwright() as playwright:
+                browser = playwright.chromium.launch(
+                    executable_path=str(browser_runtime["chrome_binary"]),
+                    args=browser_runtime["chrome_args"],
+                )
+                page = browser.new_page(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+                page.goto(f"http://admin.archivebox.localhost:{port}/admin/login/?next=/admin/")
+                page.locator("#id_username").fill(admin_user.username)
+                page.locator("#id_password").fill("testpassword")
+                page.locator('input[type="submit"]').click()
+                toggle = page.locator("#progress-collapse")
+                if toggle.get_attribute("aria-expanded") == "false":
+                    toggle.click()
+                pane = page.locator("#screencast-panel")
+                expect(pane.locator(".viewport img")).to_be_visible()
+                expect(pane.locator(".omnibox")).to_have_text(snapshots[2].url)
+                assert str(snapshots[2].pk) in pane.locator(".viewport img").get_attribute("src")
+                # Before navigation finishes, only the first host has an archived icon.
+                first_tab = pane.locator(f'.tab[data-target-id="{snapshots[1].pk}"]')
+                second_tab = pane.locator(f'.tab[data-target-id="{snapshots[2].pk}"]')
+                expect(first_tab.locator("img")).to_be_visible()
+                expect(first_tab.locator("img")).to_have_js_property("naturalWidth", 256)
+                expect(second_tab.locator("svg")).to_be_visible()
+                writer_pool.submit(finish_icon).result(timeout=10)
+                expect(first_tab.locator("img")).to_have_attribute("src", re.compile(f"/{snapshots[1].pk}/preview/favicon/"))
+                # An explicit choice on the left wins even while this tab's
+                # first frame is blank and a sibling is already painting.
+                tree = page.locator("#crawl-tree")
+                tree.locator(f'[data-snapshot-id="{snapshots[1].pk}"] .snapshot-toggle').click()
+                expect(first_tab).to_have_attribute("aria-selected", "true")
+                expect(pane.locator(".omnibox")).to_have_text(snapshots[1].url)
+                tree.locator(f'[data-snapshot-id="{snapshots[2].pk}"] .snapshot-toggle').click()
+                expect(second_tab).to_have_attribute("aria-selected", "true")
+                expect(pane.locator(".omnibox")).to_have_text(snapshots[2].url)
+                expect(pane.locator(".viewport img")).to_have_attribute("src", re.compile(str(snapshots[2].pk)))
+                tree.locator(".crawl-toggle").click()
+                pane.locator(".preview-tab:visible .close-preview").first.click()
+                pane.locator(".preview-tab:visible .close-preview").click()
+                expect(pane.locator(".preview-tab:visible")).to_have_count(0)
+                pause = pane.get_by_role("button", name="Pause snapshot")
+                expect(pause).to_be_disabled()
+                tree.locator(".crawl-title-link").click()
+                expect(tree.locator(".crawl-toggle")).to_have_attribute("aria-expanded", "true")
+                expect(pane.locator('.preview-tab:visible [aria-selected="true"]')).to_have_count(1)
+                # Both captures are still blocked in Chrome. Only the selected
+                # snapshot's hooks should stop before the server releases them.
+                pane.locator("select").select_option(str(snapshots[2].pk))
+                pane.locator("select").select_option(str(snapshots[1].pk))
+                expect(first_tab).to_have_attribute("aria-selected", "true")
+                expect(pause).to_be_enabled()
+                with page.expect_response(lambda response: response.request.method == "PATCH") as patch:
+                    pause.click()
+                assert urlsplit(patch.value.url).path == f"/api/v1/core/snapshot/{snapshots[1].pk}"
+                assert patch.value.request.post_data_json == {"action": "pause"}
+                assert patch.value.ok and patch.value.json()["status"] == "paused"
+                expect(first_tab).to_have_count(0)
+                expect(second_tab).to_have_attribute("aria-selected", "true")
+                expect(pause).to_be_enabled()
+                writers[0].wait(timeout=10)
+                assert writers[1].is_running()
+                browser.close()
         finally:
-            try:
-                for writer in writers:
-                    try:
-                        writer.resume()
-                    except psutil.NoSuchProcess:
-                        pass
-            finally:
-                painted_http_server.release_images.set()
-                runner.join(timeout=120)
+            painted_http_server.release_images.set()
+            runner.join(timeout=120)
         assert not runner.is_alive()
         assert not errors, errors
         assert not any(frame.exists() for frame in frames)
+        snapshots[1].refresh_from_db()
+        snapshots[2].refresh_from_db()
+        assert snapshots[1].status == Snapshot.StatusChoices.PAUSED
+        assert snapshots[2].status == Snapshot.StatusChoices.SEALED
+        crawl.refresh_from_db()
+        assert crawl.status != Crawl.StatusChoices.PAUSED
 
     def test_live_progress_hides_finished_cancelled_crawl(self, client, admin_user, crawl, snapshot):
         from archivebox.core.models import ArchiveResult, Snapshot
@@ -1319,6 +1712,7 @@ class TestLiveProgressView:
         scoped = payload["active_crawls"][0]
         assert [item["id"] for item in scoped["active_snapshots"]] == [str(snapshot.pk).replace("-", "")]
         assert scoped["label"] == "https://public-page.example/"
+        assert "domains" not in scoped and "source" not in scoped
         body = response.content.decode()
         for private_value in (
             "private-seed.example",
@@ -1677,6 +2071,26 @@ class TestLiveProgressView:
         assert str(snapshot.id) in running_process_sql
         assert str(unrelated.pk) not in running_process_sql
 
+        # Breadth-first admission can park more URLs than fit in the tree.
+        # Newer leases must not evict the page that is actually capturing.
+        from archivebox.core.models import Snapshot
+
+        for i in range(24):
+            Snapshot.objects.create(crawl=snapshot.crawl, url=f"https://archivebox.io/{i}", status="started")
+        expanded = client.get(reverse("live_progress"), {"expanded_crawl": str(snapshot.crawl_id)}, HTTP_HOST=ADMIN_TEST_HOST).json()
+        active_crawl = next(item for item in expanded["active_crawls"] if item["id"] == str(snapshot.crawl_id))
+        assert active_crawl["active_snapshots_count"] == 1
+        assert len(active_crawl["active_snapshots"]) == 20
+        assert active_crawl["active_snapshots"][0]["id"] == str(snapshot.pk)
+        assert active_crawl["active_snapshots"][0]["worker_state"] == "running"
+
+        visible = [item["id"] for item in active_crawl["active_snapshots"]]
+        parked = Snapshot.objects.filter(crawl=snapshot.crawl).exclude(pk__in=visible).first()
+        Snapshot.objects.filter(pk=parked.pk).update(modified_at=timezone.now())
+        updated = client.get(reverse("live_progress"), {"expanded_crawl": str(snapshot.crawl_id)}, HTTP_HOST=ADMIN_TEST_HOST).json()
+        refreshed = next(item for item in updated["active_crawls"] if item["id"] == str(snapshot.crawl_id))
+        assert [item["id"] for item in refreshed["active_snapshots"]] == visible
+
     def test_live_progress_keeps_started_snapshots_in_a_stable_order_while_heartbeats_move_modified_at(
         self,
         client,
@@ -1980,6 +2394,27 @@ class TestLiveProgressView:
         assert process_entry["status"] == "succeeded"
         assert "pid" not in process_entry
 
+    def test_live_progress_drops_previous_runner_hooks_on_restart(self, client, admin_user, snapshot, real_snapshot_hook_projection):
+        from archivebox.machine.models import Process
+
+        hook, result = real_snapshot_hook_projection
+        runner = Process.objects.create(
+            machine=hook.machine,
+            process_type=Process.TypeChoices.ORCHESTRATOR,
+            status=Process.StatusChoices.EXITED,
+            started_at=hook.started_at,
+            ended_at=hook.ended_at,
+            pid=hook.pid,
+            cmd=["archivebox", "run"],
+        )
+        Process.objects.filter(pk=hook.pk).update(parent=runner)
+        client.force_login(admin_user)
+        data = client.get(reverse("live_progress"), HTTP_HOST=ADMIN_TEST_HOST).json()
+        crawl = next(item for item in data["active_crawls"] if item["id"] == str(snapshot.crawl_id))
+        row = next(item for item in crawl["active_snapshots"] if item["id"] == str(snapshot.id))
+        assert str(hook.id) not in {item["process_id"] for item in row["all_plugins"]}
+        assert snapshot.archiveresult_set.filter(pk=result.pk).exists()
+
     def test_live_progress_times_current_attempt_and_shows_interrupted_capture_waiting(
         self,
         client,
@@ -2067,6 +2502,73 @@ class TestLiveProgressDisplayWindow:
         displayed = next(item for item in response.json()["active_crawls"] if item["id"] == str(crawl.pk))
         assert displayed["label"] == (expected_url or str(crawl.pk))[:60]
         assert displayed["urls_preview"] == expected_url
+
+    def test_collapsed_crawl_domains_and_submission_source(self, client, api_headers, admin_user):
+        response = client.post(
+            "/api/v1/cli/add",
+            data={"urls": ["https://www.python.org/", "https://python.org/about/", "https://www.djangoproject.com/", "https://go.dev/"]},
+            content_type="application/json",
+            HTTP_ORIGIN="moz-extension://8b846704-22cb-4611-8076-c9dda416cf1f",
+            **api_headers,
+        )
+        assert response.status_code == 200, response.content
+        cid = response.json()["result"]["crawl_id"]
+        client.force_login(admin_user)
+        for expanded in ("", cid):
+            progress = client.get(reverse("live_progress"), {"expanded_crawl": expanded}, HTTP_HOST=ADMIN_TEST_HOST)
+            job = next(row for row in progress.json()["active_crawls"] if row["id"] == cid)
+            assert job["domains"] == "python.org, djangoproject.com, …"
+            assert job["source"] == "Browser Extension"
+
+    def test_live_progress_previews_both_ends_of_the_queue(self, client, admin_user):
+        from datetime import timedelta
+        from archivebox.core.models import ArchiveResult, Snapshot
+        from archivebox.crawls.models import Crawl
+
+        now = timezone.now()
+        jobs = [
+            Crawl.objects.create(
+                urls=f"https://docs.python.org/3/library/{module}.html",
+                created_by=admin_user,
+                created_at=now - timedelta(minutes=i),
+            )
+            for i, module in enumerate("os sys pathlib time re json asyncio ssl socket csv math uuid zipfile io abc types".split())
+        ]
+        # Editing an old crawl must not move it into the newest group.
+        Crawl.objects.filter(pk=jobs[-1].pk).update(modified_at=now + timedelta(minutes=1))
+        Snapshot.objects.create(crawl=jobs[3], url=jobs[3].urls)
+        interrupted = Snapshot.objects.create(crawl=jobs[4], url=jobs[4].urls)
+        ArchiveResult.objects.create(snapshot=interrupted, plugin="wget", status="started", start_ts=now)
+        Snapshot.objects.create(crawl=jobs[-1], url=jobs[-1].urls, status="sealed", downloaded_at=now)
+        client.force_login(admin_user)
+
+        def tree(**params):
+            response = client.get(reverse("live_progress"), {"expanded_crawl": "", **params}, HTTP_HOST=ADMIN_TEST_HOST)
+            assert response.status_code == 200, response.content
+            return response.json()
+
+        payload = tree()
+        assert [row["id"] for row in payload["active_crawls"]] == [str(job.pk) for job in jobs[:3]]
+        preview = payload["queued_crawls"]
+        assert [row["id"] for row in preview] == [str(job.pk) for job in jobs[3:5] + jobs[-5:]]
+        assert [row["id"] for row in preview if row["has_started"]] == [str(jobs[4].pk), str(jobs[-1].pk)]
+        assert all(row["domains"] == "docs.python.org" and "active_snapshots" not in row for row in preview)
+        visible = payload["active_crawls"] + preview
+        assert [row["id"] for row in visible] == [str(job.pk) for job in jobs[:5] + jobs[-5:]]
+        assert payload["hidden_crawls"] == [{"status": "queued", "count": 6, "url": "/admin/crawls/crawl/?status__exact=queued"}]
+        # Selecting a sparse row must load only that job's details and leave
+        # the two ends of the queue in place.
+        opened = tree(expanded_crawl=str(jobs[4].pk))
+        assert [row["id"] for row in opened["active_crawls"] if not row.get("collapsed")] == [str(jobs[4].pk)]
+        assert opened["queued_crawls"] == preview
+        assert opened["hidden_crawls"] == payload["hidden_crawls"]
+        assert not tree(crawl_id=str(jobs[0].pk)).get("queued_crawls")
+        assert not tree(tree="0").get("queued_crawls")
+
+        Crawl.objects.filter(pk__in=[job.pk for job in jobs[10:]]).update(status="sealed")
+        payload = tree()
+        assert [row["id"] for row in payload["queued_crawls"]] == [str(job.pk) for job in jobs[3:10]]
+        assert payload["hidden_crawls"] == []
 
     def test_live_progress_shows_three_crawls_started_then_paused_then_queued(self, client, admin_user):
         from datetime import timedelta

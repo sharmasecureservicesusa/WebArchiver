@@ -18,7 +18,7 @@ from django.contrib import admin
 from django.core.cache import caches
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db import IntegrityError, connections, models, transaction
-from django.db.models import Case, F, Q, QuerySet, Sum, Value, When
+from django.db.models import F, Q, QuerySet, Sum, Value
 from django.db.models.fields.json import KT
 from django.db.models.functions import (
     Coalesce,
@@ -53,7 +53,9 @@ from archivebox.misc.util import (
     equivalent_urls,
     htmldecode,
     iri_to_uri,
+    is_public_target,
     parse_date,
+    resolve_public_targets,
     sanitize_html_text,
     to_json,
     ts_to_date_str,
@@ -69,6 +71,23 @@ from archivebox.workers.models import ACTIVE_STATE_LEASE_SECONDS, RETRY_AT_MAX, 
 
 if TYPE_CHECKING:
     from archivebox.config.common import ArchiveBoxBaseConfig
+
+
+class ShareInvitation(models.Model):
+    # Pending email invitations must be revocable before an account exists.
+    # Only accepting the invitation creates a normal, individual Viewer grant.
+    email = models.EmailField()
+    snapshot = models.ForeignKey("Snapshot", null=True, on_delete=models.CASCADE, related_name="+")
+    folder = models.ForeignKey("Folder", null=True, on_delete=models.CASCADE, related_name="+")
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(snapshot__isnull=False, folder__isnull=True) | models.Q(snapshot__isnull=True, folder__isnull=False),
+                name="share_invitation_one_record",
+            ),
+        ]
 
 
 class FolderQuerySet(models.QuerySet):
@@ -153,7 +172,12 @@ class Folder(models.Model):
 
     id = CompactUUIDField(primary_key=True, default=uuid7, editable=False, unique=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="folder_set")
+    permissions = models.CharField(max_length=16, choices=[("public", "Public"), ("private", "Private")], default="public")
     name = models.CharField(max_length=100)
+    # Transfers preserve the original creator and archived files.
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="+", editable=False)
+    shared_with = models.ManyToManyField(settings.AUTH_USER_MODEL, blank=True, related_name="+", editable=False)
+    editors = models.ManyToManyField(settings.AUTH_USER_MODEL, blank=True, related_name="+", editable=False)
     parent = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="children")
     position = models.PositiveIntegerField(default=0)
     rules = models.JSONField(null=True, blank=True, default=None)
@@ -200,11 +224,53 @@ class Folder(models.Model):
         return self.rules is not None
 
     @property
+    def plugin(self) -> str | None:
+        from archivebox.plugins.discovery import get_plugin_apps
+
+        # Legacy folders have random IDs. Only the original system-created
+        # Media Types child can belong to a viewer. The selected viewer is
+        # editable and can also be used by any number of personal folders.
+        if not self.is_smart or self.created_by_id or not self.parent_id:
+            return None
+        if self.parent.parent_id or self.parent.name.removesuffix(" (smart)") != "🗂️ Media Types":
+            return None
+        for plugin, app in get_plugin_apps().items():
+            if getattr(app, "MEDIA_FOLDER", {}).get("name") == self.name:
+                return plugin
+        # Collections can still have the viewer bundle from before the
+        # original core.0069 fixtures were handed to the plugins.
+        return {
+            "🎥 Videos": "vidgrid",
+            "🎵 Music": "musiclist",
+            "🎙️ Podcasts": "podcastlist",
+            "📄 PDFs": "pdfgrid",
+            "📖 Articles": "articlegrid",
+            "💬 Social Media": "sociallist",
+        }.get(self.name)
+
+    @property
+    def is_default(self) -> bool:
+        if not self.is_smart or self.created_by_id:
+            return False
+        if not self.parent_id:
+            return self.name.removesuffix(" (smart)") in {"📥 Inbox", "⭐️ Favorites", "🗂️ Media Types", "Sizes", "Years"}
+        if self.parent.parent_id:
+            return False
+        group = self.parent.name.removesuffix(" (smart)")
+        if group == "🗂️ Media Types":
+            return self.plugin is not None or self.name in {"📰 News", "✉️ Email & Calendar", "👾 Developer"}
+        if group == "Sizes":
+            return self.name in {">1GB", ">250mb", ">50mb", ">20mb", "<1mb"}
+        # Years is the set installed at initialization, not a rolling window.
+        return group == "Years" and bool(re.fullmatch(r"[0-9]{4}", self.name)) and self.rules.get("query") == f"bookmarked:{self.name}"
+
+    @property
     def is_container(self):
         from archivebox.core.smart_folders import CHILDREN_RULES
 
         return (
-            self.rules is not None and {key: value for key, value in self.rules.items() if key not in {"limit", "sort"}} == CHILDREN_RULES
+            self.rules is not None
+            and {key: value for key, value in self.rules.items() if key not in {"limit", "sort", "viewer"}} == CHILDREN_RULES
         )
 
     def save(self, *args, **kwargs):
@@ -310,108 +376,57 @@ class Folder(models.Model):
         return queryset.in_folder(folder_id)
 
     @classmethod
-    def tree(cls, *, public=False, path_pattern=None):
-        from archivebox.core.smart_folders import RuleQuery
-        from archivebox.core.permissions import PERMISSIONS_PUBLIC, public_snapshots_queryset
+    def tree(cls, *, public=False, path_pattern=None, request=None, folders=None):
+        from archivebox.core.permissions import PERMISSIONS_PUBLIC
 
-        if public:
-            # Equal bounds keep the existence probe on the existing
-            # (folder, permissions) index even when SQLite's statistics make
-            # equality choose a table scan for a heavily skewed collection.
-            visible = Snapshot.objects.filter(
-                folder_id=models.OuterRef("pk"),
-                permissions__gte=PERMISSIONS_PUBLIC,
-                permissions__lte=PERMISSIONS_PUBLIC,
-            )
-            folders = list(cls.objects.annotate(has_public_snapshots=models.Exists(visible)))
-        else:
-            folders = list(cls.objects.all())
+        # Folder names belong to the folder and its ancestors. Reading the
+        # sidebar must never execute the saved searches behind those names.
+        from archivebox.core.permissions import accessible_folders
+
+        member = public and request is not None and request.user.is_active
+        allowed = accessible_folders(request.user) if member and not request.user.is_superuser else set()
+        if folders is None:
+            folders = cls.objects.order_by()
         children, by_id = {}, {folder.pk: folder for folder in folders}
+        shared_roots = {}
         for folder in folders:
+            # Prune the branch before building breadcrumbs and child counts.
+            # A public child cannot disclose another member's private parent.
+            if public and folder.permissions != PERMISSIONS_PUBLIC:
+                if not member or not ((request.user.is_staff and request.user.is_superuser) or folder.pk in allowed):
+                    continue
+            # A direct grant can start below a hidden ancestor. Keep it as a
+            # candidate root until we know whether a visible path reaches it.
+            if folder.parent_id and (
+                (public and folder.pk in allowed and folder.parent_id not in allowed) or (not public and folder.parent_id not in by_id)
+            ):
+                shared_roots[folder.pk] = folder
             children.setdefault(folder.parent_id, []).append(folder)
         for siblings in children.values():
             siblings.sort(key=lambda f: (f.position, f.name, str(f.pk)))
         ordered = []
         pending = [(folder, 0) for folder in reversed(children.get(None, []))]
-        while pending:
-            folder, level = pending.pop()
+        while pending or shared_roots:
+            if pending:
+                folder, level = pending.pop()
+                shared_roots.pop(folder.pk, None)
+            else:
+                from copy import copy
+
+                # Hide the parent ID in sidebar markup and breadcrumbs without
+                # changing the real relationship used by the rule compiler.
+                pk, root = shared_roots.popitem()
+                folder = by_id[pk] = copy(root)
+                folder.parent_id = None
+                level = 0
             folder.level = level
             folder.path_label = f"{by_id[folder.parent_id].path_label} / {folder.name}" if folder.parent_id else folder.name
             if path_pattern is None or path_pattern.search(folder.path_label):
                 ordered.append(folder)
             pending.extend((child, level + 1) for child in reversed(children.get(folder.pk, [])))
-        # Descendants contain their parent's entire breadcrumb. For a literal
-        # path search, an unrelated branch cannot establish a public match.
-        smart = [folder for folder in ordered if folder.is_smart and (not folder.is_container or folder.rules.get("limit") is not None)]
-        if public and smart:
-            from archivebox.progressmonitor.collection import snapshot_list_count
-
-            recent_ids = list(Snapshot.objects.order_by("-pk").values_list("pk", flat=True)[:128])
-            compiler = RuleQuery(folders)
-            # Equivalent compiled predicates have the same public witnesses.
-            # Group after compilation because relative folder rules and limits
-            # can give identical-looking saved rules different memberships.
-            groups = {}
-            for folder in smart:
-                groups.setdefault(compiler.folder(folder.pk), []).append(folder)
-            budget = connections[cls.objects.db].features.max_query_params
-
-            def visibility_for(ids, checks):
-                query = (
-                    cls.objects.filter(pk__in=ids)
-                    .annotate(matches=Case(*checks, default=False, output_field=models.BooleanField()))
-                    .values_list("pk", "matches")
-                )
-                # Count the actual parameters, including nested IN rules,
-                # candidate IDs and the CASE itself. Split only if necessary.
-                if budget is not None and len(query.query.get_compiler(using=query.db).as_sql()[1]) > budget:
-                    mid = len(ids) // 2
-                    if not mid:
-                        # Never expose a folder whose public membership cannot
-                        # be verified within the current database limit.
-                        return {ids[0]: False}
-                    return visibility_for(ids[:mid], checks[:mid]) | visibility_for(ids[mid:], checks[mid:])
-                return dict(query)
-
-            # Bound SQL complexity even on backends with no parameter cap.
-            for group in batched(groups.items(), 24):
-                checks = []
-                for predicate, members in group:
-                    matches = public_snapshots_queryset(Snapshot.objects.filter(predicate))
-                    summary = snapshot_list_count(matches, first_match=True)
-                    witness = summary.get("snapshot_id") if summary else None
-                    candidates = [witness, *recent_ids] if witness else recent_ids
-                    # Recheck current permissions even for cached witnesses.
-                    visible = Snapshot.objects.filter(pk__in=candidates).filter(models.Exists(matches.filter(pk=models.OuterRef("pk"))))
-                    checks.append(When(pk=members[0].pk, then=models.Exists(visible)))
-                visibility = visibility_for([members[0].pk for _, members in group], checks)
-                for _, members in group:
-                    for folder in members:
-                        folder.has_public_snapshots = visibility[members[0].pk]
-        if public:
-            for folder in ordered:
-                if folder.has_public_snapshots:
-                    parent_id = folder.parent_id
-                    while parent_id and not by_id[parent_id].has_public_snapshots:
-                        # A limited container may select only private/unlisted
-                        # captures even when a child has other public captures.
-                        # Its own compiled selection, not the child, decides.
-                        if by_id[parent_id].is_container and by_id[parent_id].rules.get("limit") is not None:
-                            break
-                        by_id[parent_id].has_public_snapshots = True
-                        parent_id = by_id[parent_id].parent_id
-        result = []
         for folder in ordered:
-            if public and path_pattern is None and folder.parent_id and not by_id[folder.parent_id].has_public_snapshots:
-                # Preserve the tree: do not reveal an empty parent as a breadcrumb
-                # or silently promote its descendants into a different folder.
-                # Path search independently returns matching eligible descendants.
-                folder.has_public_snapshots = False
-            if public and not folder.has_public_snapshots:
-                continue
-            folder.has_children = any(not public or child.has_public_snapshots for child in children.get(folder.pk, []))
-            result.append(folder)
-        return result
+            folder.has_children = bool(children.get(folder.pk))
+        return ordered
 
     @classmethod
     def path_choices(cls, folders=None):
@@ -686,6 +701,13 @@ class SnapshotQuerySet(PagedQuerySet):
         from archivebox.api.webhook_membership import track_membership
 
         objs = list(objs)
+        # Django bypasses save() for bulk edits, including permission
+        # changes propagated from a parent crawl.
+        if "config" in fields or "url" in fields:
+            with resolve_public_targets():
+                for obj in objs:
+                    if obj.ensure_permissions_config() and "config" not in fields:
+                        fields = [*fields, "config"]
         with track_membership(lambda: [obj.pk for obj in objs]):
             return super().bulk_update(objs, fields, *args, **kwargs)
 
@@ -738,12 +760,13 @@ class SnapshotQuerySet(PagedQuerySet):
                         .values_list("pk", "permissions")
                     )
 
-            for obj in objs:
-                if isinstance(obj, self.model):
-                    obj.ensure_permissions_config(crawl_permissions=crawl_permissions_by_id.get(compact_uuid(obj.crawl_id)))
-                    # bulk_create bypasses pre_save, so clamp CharFields here too
-                    # (e.g. page titles) to stay within postgres VARCHAR limits.
-                    truncate_overlong_charfields(obj)
+            with resolve_public_targets():
+                for obj in objs:
+                    if isinstance(obj, self.model):
+                        obj.ensure_permissions_config(crawl_permissions=crawl_permissions_by_id.get(compact_uuid(obj.crawl_id)))
+                        # bulk_create bypasses pre_save, so clamp CharFields here too
+                        # (e.g. page titles) to stay within postgres VARCHAR limits.
+                        truncate_overlong_charfields(obj)
             return super().bulk_create(objs, *args, **kwargs)
 
     # =========================================================================
@@ -1305,6 +1328,7 @@ class SnapshotQuerySet(PagedQuerySet):
         preview_paths: dict | None = None,
         player_files: dict | None = None,
         snapshot_order=None,
+        public_only=False,
     ) -> str:
         """Generate main index HTML from snapshots"""
         from datetime import datetime
@@ -1323,6 +1347,13 @@ class SnapshotQuerySet(PagedQuerySet):
         write_static_ui_assets(export_root)
         template = "static_index.html" if with_headers else "minimal_index.html"
         snapshot_list = list(self.iterator(chunk_size=500))
+        if public_only:
+            # Both the HTML and portable manifest read these temporary instances.
+            # A public child can still have a private parent.
+            folders = {folder.pk for folder in Folder.tree(public=True)}
+            for snapshot in snapshot_list:
+                if snapshot.folder_id not in folders:
+                    snapshot.folder_id = None
         if snapshot_order is not None:
             positions = {snapshot_id: index for index, snapshot_id in enumerate(snapshot_order)}
             snapshot_list.sort(key=lambda snapshot: positions[snapshot.pk])
@@ -1460,6 +1491,10 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
     notes = models.TextField(blank=True, null=False, default="")
     # output_dir is computed via @cached_property from fs_version and get_storage_path_for_version()
 
+    # Transfers preserve the original creator and archived files.
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="+", editable=False)
+    shared_with = models.ManyToManyField(settings.AUTH_USER_MODEL, blank=True, related_name="+", editable=False)
+    editors = models.ManyToManyField(settings.AUTH_USER_MODEL, blank=True, related_name="+", editable=False)
     folder = models.ForeignKey(Folder, null=True, blank=True, on_delete=models.SET_NULL, related_name="snapshots")
 
     tags = models.ManyToManyField(Tag, blank=True, through=SnapshotTag, related_name="snapshot_set", through_fields=("snapshot", "tag"))
@@ -1613,23 +1648,18 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
     @classmethod
     def delete_requested(cls, *, batch_size=100, drain: bool = False, requested_after: datetime | None = None):
         from archivebox.crawls.locks import crawl_lifecycle_lock, owned_crawl_ids
-        from archivebox.misc.db import uses_crawl_claims
 
         # Finish the bounded read before touching files: even an open SELECT
         # cursor can hold a SQLite read lock for the duration of slow cleanup.
         queryset = cls.objects.filter(status=cls.DELETING_STATE).select_related("crawl__created_by").order_by("pk")
         if requested_after is not None:
             queryset = queryset.filter(modified_at__gt=requested_after)
-        if uses_crawl_claims():
-            queryset = queryset.exclude(crawl_id__in=owned_crawl_ids())
+        queryset = queryset.exclude(crawl_id__in=owned_crawl_ids())
         # The daemon's existing filesystem job can drain successive pages.
         # Keyset iteration advances past failed rows, attempting each only once.
         pending = queryset.paged_iterator(chunk_size=batch_size) if drain else list(queryset[:batch_size])
         for snapshot in pending:
             try:
-                if not uses_crawl_claims():
-                    snapshot.delete()
-                    continue
                 # A peer may already be stopping writers or deleting the
                 # same objects. Recheck the request after admission.
                 with crawl_lifecycle_lock(str(snapshot.crawl_id), blocking=False) as claimed:
@@ -1711,6 +1741,26 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
             retry_at=when or timezone.now(),
         )
 
+    def retry_tag_ids(self, explicit, plugins=None):
+        from archivebox.plugins.discovery import get_plugin_apps
+
+        # Each capture owns its outcomes. Respect explicit crawl tags and
+        # leave classifications alone when rerunning an unrelated plugin.
+        names = {
+            tag.casefold()
+            for plugin, app in get_plugin_apps().items()
+            if plugins is None or plugin in plugins
+            for tag in getattr(app, "RETRY_TAGS", ())
+        }
+        names.difference_update(tag.casefold() for tag in explicit)
+        if not names:
+            return []
+        return [pk for pk, name in self.tags.values_list("pk", "name") if name.casefold() in names]
+
+    def clear_retry_tags(self, plugins=None):
+        if ids := self.retry_tag_ids(self.crawl.parse_tag_names(self.crawl.tags_str or ""), plugins):
+            self.remove_tag_ids(ids)
+
     def schedule_plugin_run(self, plugins: Iterable[str], *, when=None) -> bool:
         """Persist one snapshot-scoped plugin request until abx-dl completes it."""
         plugin_names = sorted({name.strip() for name in plugins if name.strip()})
@@ -1721,7 +1771,6 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
             current = type(self).objects.select_related("crawl").get(pk=self.pk)
             pending_plugins = {str(name).strip() for name in (current.config or {}).get("RETRY_PLUGINS", []) if str(name).strip()}
             config = {**(current.config or {}), "RETRY_PLUGINS": sorted(pending_plugins | set(plugin_names))}
-            status = current.status if current.status == self.StatusChoices.SEALED else self.StatusChoices.QUEUED
             updated = (
                 type(self)
                 .objects.filter(
@@ -1732,7 +1781,8 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
                 )
                 .update(
                     config=config,
-                    status=status,
+                    status=self.StatusChoices.QUEUED,
+                    downloaded_at=None,
                     retry_at=retry_at,
                     modified_at=timezone.now(),
                 )
@@ -1744,7 +1794,8 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
             raise RuntimeError(f"Snapshot {self.pk} changed repeatedly while scheduling plugins")
 
         self.refresh_from_db()
-        if status in self.RUNNABLE_STATES and self.crawl_id:
+        if self.crawl_id:
+            self.clear_retry_tags(plugin_names)
             crawl_status = crawl.StatusChoices.STARTED if crawl.status == crawl.StatusChoices.STARTED else crawl.StatusChoices.QUEUED
             crawl.update_and_requeue(status=crawl_status, retry_at=retry_at)
         return True
@@ -1790,7 +1841,9 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
             self.refresh_from_db()
             parent_status = Crawl.objects.filter(id=self.crawl_id).values_list("status", flat=True).first()
             if parent_status == Crawl.StatusChoices.SEALED and self.status != self.StatusChoices.SEALED:
-                self.cancel()
+                # We just claimed the child for cleanup. Its future retry_at
+                # belongs to us, so there is no downloader to signal.
+                self._finalize_cancel()
             return True
 
         if parent_status == Crawl.StatusChoices.PAUSED and self.status not in (self.StatusChoices.PAUSED, self.StatusChoices.SEALED):
@@ -1863,14 +1916,22 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
         A publisher supplies the date already written in its canonical record;
         direct terminal transitions otherwise use the current time.
         """
-        if self.status == self.StatusChoices.SEALED:
+        if self.status == self.StatusChoices.SEALED and self.retry_at is None:
             return True
         now = modified_at or timezone.now()
-        updated = (
-            type(self)
-            .objects.filter(pk=self.pk, retry_at=self.retry_at, status__in=self.OPEN_STATES)
-            .update(status=self.StatusChoices.SEALED, retry_at=None, modified_at=Greatest("modified_at", now))
+        # Consume the plugin selection in the same write as the seal. A crash
+        # before it must leave the entire request available to the next owner.
+        owned = type(self).objects.filter(
+            pk=self.pk,
+            retry_at=self.retry_at,
+            status=self.status,
+            status__in=(*self.OPEN_STATES, self.StatusChoices.SEALED),
         )
+        updates = {}
+        if "RETRY_PLUGINS" in self.config:
+            owned = owned.filter(config=self.config)
+            updates["config"] = {key: value for key, value in self.config.items() if key != "RETRY_PLUGINS"}
+        updated = owned.update(status=self.StatusChoices.SEALED, retry_at=None, modified_at=Greatest("modified_at", now), **updates)
         self.refresh_from_db()
         if updated == 1:
             from archivebox.misc.db import notify_snapshot_sealed
@@ -1897,23 +1958,34 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
         return False
 
     def cancel(self) -> None:
-        if self.status != self.StatusChoices.SEALED:
-            # Explicit cancellation also accepts old, partially captured rows
-            # with no live downloader. Preserve their existing metadata cleanup
-            # before the seal; normal execution instead does this in abx-dl's
-            # cleanup phase. This removes stale archive metadata, not processes:
-            # only the downloader owns stopping its running hooks.
-            never_started = (
-                self.status == self.StatusChoices.QUEUED
-                and self.downloaded_at is None
-                and not self.output_size
-                and not self.archiveresult_set.exists()
-            )
-            # Untouched bulk queue entries have nothing to reconcile. In
-            # particular, cancellation must not stat/glob remote archive paths.
-            if not never_started:
-                self.finalize_output_metadata()
-            self.seal()
+        if self.status == self.StatusChoices.SEALED:
+            return
+        # Close admission immediately, but keep the live lease until the
+        # owner has killed its hooks and published the partial capture.
+        # Cleaning up here would unlink the PID files needed to stop them,
+        # and another server may not even have this snapshot on disk.
+        if self.status == self.StatusChoices.STARTED and self.retry_at and self.retry_at > timezone.now():
+            self.safe_update({"status": self.StatusChoices.SEALED}, extra_filter={"status": self.StatusChoices.STARTED})
+            return
+        self._finalize_cancel()
+
+    def _finalize_cancel(self) -> None:
+        # Explicit cancellation also accepts old, partially captured rows
+        # with no live downloader. Preserve their existing metadata cleanup
+        # before the seal; normal execution instead does this in abx-dl's
+        # cleanup phase. This removes stale archive metadata, not processes:
+        # only the downloader owns stopping its running hooks.
+        never_started = (
+            self.status == self.StatusChoices.QUEUED
+            and self.downloaded_at is None
+            and not self.output_size
+            and not self.archiveresult_set.exists()
+        )
+        # Untouched bulk queue entries have nothing to reconcile. In
+        # particular, cancellation must not stat/glob remote archive paths.
+        if not never_started:
+            self.finalize_output_metadata(cancelled=True)
+        self.seal()
 
     def get_delete_after_config_value(self):
         from archivebox.config.common import resolve_delete_after_config_value
@@ -2015,24 +2087,23 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
         return Binary.objects.filter(process_set__archiveresult__snapshot_id=self.id).distinct()
 
     def ensure_permissions_config(self, crawl_permissions: str | None = None) -> bool:
+        from archivebox.core.permissions import PERMISSIONS_PRIVATE, PERMISSIONS_PUBLIC, PERMISSIONS_VALUES, normalize_permissions
+
         config = dict(self.config or {})
         permission = str(config.get("PERMISSIONS") or "").strip().lower()
-        from archivebox.core.permissions import PERMISSIONS_PUBLIC, PERMISSIONS_VALUES, normalize_permissions
-
         if permission not in PERMISSIONS_VALUES:
             if self.crawl_id and not crawl_permissions:
                 crawl_permissions = Crawl.objects.filter(pk=self.crawl_id).values_list("permissions", flat=True).first()
-            config["PERMISSIONS"] = normalize_permissions(
-                crawl_permissions,
-                default=PERMISSIONS_PUBLIC,
-            )
-            self.config = config
-            return True
-        elif config.get("PERMISSIONS") != permission:
-            config["PERMISSIONS"] = permission
-            self.config = config
-            return True
-        return False
+            permission = normalize_permissions(crawl_permissions, default=PERMISSIONS_PUBLIC)
+
+        # A public crawl can discover LAN URLs. Apply this after inheritance
+        # and explicit overrides, before replay, search or hooks can see the row.
+        if permission != PERMISSIONS_PRIVATE and not is_public_target(self.url):
+            permission = PERMISSIONS_PRIVATE
+        if config.get("PERMISSIONS") == permission:
+            return False
+        self.config = {**config, "PERMISSIONS": permission}
+        return True
 
     def validate_url_for_archiving(self, *, config: Mapping[str, Any] | Any | None = None) -> None:
         try:
@@ -2054,8 +2125,10 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
             if self.folder_id and (creating or update_fields is None or {"folder", "folder_id"}.intersection(update_fields)):
                 self.folder_id = Folder.destination(self.folder_id)
             validate_url_field = self._state.adding or update_fields is None or "url" in update_fields
-            if self.ensure_permissions_config() and update_fields is not None:
-                kwargs["update_fields"] = tuple(dict.fromkeys([*update_fields, "config"]))
+            # Status and metadata updates must not trigger DNS lookups.
+            if validate_url_field or "config" in update_fields:
+                if self.ensure_permissions_config() and update_fields is not None:
+                    kwargs["update_fields"] = tuple(dict.fromkeys([*update_fields, "config"]))
 
             if validate_url_field:
                 self.validate_url_for_archiving()
@@ -2102,6 +2175,7 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
         """Get current ArchiveBox filesystem layout version."""
         return "0.9.5"
 
+    _FS_TIMESTAMP_VERSION = r"^0\.[0-7]\.\d+$"
     _FS_VERSION_MIGRATION_PATHS: ClassVar[dict[str, str]] = {
         "0.7.0": "0.9.0",
         "0.8.0": "0.9.0",
@@ -2152,9 +2226,18 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
         left behind when a machine stopped after the database commit but before
         the on-commit cleanup callback ran.
         """
-        current = self.fs_version
+        # Patch releases shared the same flat timestamp layout.
+        current = "0.7.0" if re.fullmatch(self._FS_TIMESTAMP_VERSION, self.fs_version) else self.fs_version
         target = self._fs_current_version()
         cleanup: tuple[Path, Path] | None = None
+
+        if current != target and source_dir is None and self.downloaded_at and self.status == self.StatusChoices.SEALED:
+            from archivebox.storage.inventory import snapshot_roots
+
+            # A peer or DB-only restore can see the row before its files. Keep
+            # the old version discoverable until a node has a tree to migrate.
+            if not any(path.is_dir() and not path.is_symlink() for path in snapshot_roots(self)):
+                return
 
         if current == "0.9.4" and target == "0.9.5" and source_dir is None:
             # WHY: every row created before 0.9.5 takes this step lazily, usually
@@ -2479,7 +2562,7 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
         0.7.x/0.8.x: archive/{timestamp}
         0.9.x: archive/users/{username}/snapshots/YYYYMMDD/{domain}/{uuid}/
         """
-        if version in ("0.7.0", "0.8.0", "0.8.5"):
+        if re.fullmatch(self._FS_TIMESTAMP_VERSION, version) or version in ("0.8.0", "0.8.5"):
             return CONSTANTS.ARCHIVE_DIR / self.timestamp
 
         elif version in ("0.9.0", "0.9.1", "0.9.2", "0.9.3", "0.9.4", "0.9.5", "1.0.0"):
@@ -2845,8 +2928,11 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
         if not self._normalize_title_candidate(self.title, snapshot_url=self.url):
             self.title = self.resolved_title or self.title
 
-        # Write back in JSONL format
-        self.write_index_jsonl(output_dir=output_dir)
+        # A layout move imports missing results only. Re-serializing an
+        # existing manifest from a partial DB makes it conflict with its
+        # original in remote storage, even when every output is unchanged.
+        if update_existing_archive_results or not jsonl_path.is_file():
+            self.write_index_jsonl(output_dir=output_dir)
 
     def reconcile_with_index_json(self, output_dir: Path | None = None, update_existing_archive_results: bool = True):
         """Deprecated: use reconcile_with_index() instead."""
@@ -2974,11 +3060,6 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
             if update_fields:
                 existing_result.save(update_fields=[*update_fields, "modified_at"])
             return
-
-        if plugin.startswith("search_backend_"):
-            # A source collection's search index is not part of the capture.
-            # Keep the hook pending until the destination runs --index-only.
-            status = ArchiveResult.StatusChoices.QUEUED
 
         # Machine.current() can probe the host and sanitize config. Do that before
         # atomic() so the transaction below only covers the two related row writes.
@@ -3434,7 +3515,10 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
             # A pending extract --plugins must not narrow a full overwrite.
             if "RETRY_PLUGINS" in self.config:
                 updates["config"] = {key: value for key, value in self.config.items() if key != "RETRY_PLUGINS"}
-        return int(self.update_and_requeue(**updates))
+        updated = self.update_and_requeue(**updates)
+        if updated and overwrite:
+            self.clear_retry_tags()
+        return int(updated)
 
     @admin.display(description="Tags")
     def tags_str(self) -> str | None:
@@ -4060,42 +4144,13 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
         self.remove_tag_ids(existing_tag_ids - tag_ids)
         self.add_tag_ids(tag_ids - existing_tag_ids)
 
-    def finalize_output_metadata(self) -> None:
-        """
-        Clean up background ArchiveResult hooks and empty results.
+    def finalize_output_metadata(self, *, shared_file=None, cancelled=False):
+        """Settle late and shared outputs once after all snapshot writers exit."""
+        from archivebox.storage.inventory import finalize_output_files
 
-        Called before entering the sealed state.
-        Reconcile late background outputs and hydrate result metadata.
-        """
-        # Clean up .pid files from output directory.
-        output_dir = Path(self.output_dir)
-        output_dir_exists = output_dir.exists()
-        if output_dir_exists:
-            from abx_dl.output_files import iter_output_paths
-
-            # A serial recursive glob can hold sealing for minutes on a remote
-            # responses tree. Share the bounded scan used for hook inventories.
-            for path in iter_output_paths(output_dir):
-                if path.match("*.pid"):
-                    path.unlink(missing_ok=True)
-
-            # Reconcile late background output without re-running hook-record
-            # dispatch. The abx-dl event projector is the sole status owner.
-            for ar in self.archiveresult_set.filter(hook_name__contains=".bg."):
-                ar.update_output_metadata_from_filesystem(snapshot_dir=output_dir)
-        else:
-            return
-
-        self.hydrate_archiveresult_output_metadata(snapshot_dir=output_dir)
-        # Hook rows may share a directory or explicitly reference another
-        # hook's file. Reconcile once here rather than rereading siblings on
-        # every hook write; list pages keep their cheap materialized total.
-        if self.archiveresult_set.exists():
-            ArchiveResult.refresh_snapshot_output_sizes({self.pk})
-
-        # Keep empty historical rows. ArchiveResults for the same plugin share
-        # one output directory, so deleting any row can remove another row's
-        # files, including log-only and otherwise unrecognized outputs.
+        root = Path(self.output_dir)
+        if root.is_dir():
+            return finalize_output_files(self, root, shared_file=shared_file, cancelled=cancelled)
 
     SERIALIZED_FIELDS: ClassVar[dict[str, str]] = {
         "id": "id",
@@ -4762,9 +4817,7 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
             "is_archived": self.is_archived,
             "archive_path": self.static_archive_path if static_export else self.archive_path_from_db,
             "archive_url": (
-                build_snapshot_index_path(self.static_archive_path, prefix="./")
-                if static_export
-                else build_snapshot_detail_url(self.archive_path_from_db)
+                build_snapshot_index_path(self.static_archive_path, prefix="./") if static_export else build_snapshot_detail_url(self)
             ),
             "output_dir": self.output_dir,
             "link_dir": self.output_dir,  # backwards compatibility alias
@@ -5639,9 +5692,15 @@ class ArchiveResult(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithNotes):
             return super().delete(using=using, keep_parents=keep_parents)
         # A historical snapshot can have multiple directory spellings. Pin
         # the selected path before the collector starts its transaction.
+        from archivebox.misc.db import sqlite_immediate_transaction_mode
+
         self._prepared_delete_paths = self.validate_output_paths_for_delete((self.output_dir,))
         try:
-            return super().delete(using=using, keep_parents=keep_parents)
+            # As for Snapshot.delete, the collector reads before its first
+            # write. Reserve the SQLite writer before those reads so a
+            # concurrent capture cannot invalidate the transaction snapshot.
+            with sqlite_immediate_transaction_mode(using):
+                return super().delete(using=using, keep_parents=keep_parents)
         finally:
             del self._prepared_delete_paths
 
@@ -5712,15 +5771,21 @@ class ArchiveResult(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithNotes):
         return files, unattributed_bytes
 
     @staticmethod
-    def refresh_snapshot_output_sizes(snapshot_ids):
+    def refresh_snapshot_output_sizes(snapshot_ids, *, snapshot_dir=None):
         for snapshot_id in snapshot_ids:
-            results = ArchiveResult.objects.filter(snapshot_id=snapshot_id, output_size__gt=0).only(
+            results = ArchiveResult.objects.filter(snapshot_id=snapshot_id).only(
                 "id",
                 "modified_at",
                 "plugin",
                 "output_files",
                 "output_size",
             )
+            if snapshot_dir is not None:
+                from archivebox.storage.inventory import reconcile_result_files
+
+                reconcile_result_files(results, root=snapshot_dir)
+            else:
+                results = results.filter(output_size__gt=0)
             files, unattributed_bytes = ArchiveResult.recorded_output_sizes(results)
             Snapshot.objects.filter(pk=snapshot_id).update(
                 output_size=sum(files.values()) + unattributed_bytes,

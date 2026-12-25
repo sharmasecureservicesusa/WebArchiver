@@ -17,6 +17,8 @@ import shutil
 import ctypes
 from urllib.parse import urlsplit
 from datetime import timedelta
+from functools import cache
+from importlib.util import find_spec
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv6Address
 from pathlib import Path
@@ -39,7 +41,6 @@ from pytest_httpserver import HTTPServer
 from werkzeug.wrappers import Response
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-WORKSPACE_ROOT = REPO_ROOT.parent
 PYTEST_BASETEMP_ROOT = (REPO_ROOT / "tests" / "out").resolve()
 SESSION_DATA_DIR = Path(
     os.environ.get("ARCHIVEBOX_PYTEST_SESSION_DATA_DIR") or tempfile.mkdtemp(prefix="archivebox-pytest-session-"),
@@ -90,11 +91,12 @@ def _assert_safe_runtime_paths(*, cwd: Path | None = None, env: dict[str, str] |
 
 def _test_source_pythonpath() -> str:
     entries: list[str] = [str(REPO_ROOT.resolve(strict=False))]
-    for repo_name in ("abxpkg", "abx-plugins", "abx-dl"):
-        for repo_path in (WORKSPACE_ROOT / repo_name, REPO_ROOT / repo_name):
-            if repo_path.exists():
-                entries.append(str(repo_path.resolve(strict=False)))
-                break
+    # Resolve the same packages as pytest. A neighboring checkout can be a
+    # different release from the plugin schemas and hooks in this environment.
+    for package in ("abxpkg", "abx_plugins", "abx_dl"):
+        spec = find_spec(package)
+        if spec and spec.origin:
+            entries.append(str(Path(spec.origin).resolve().parents[1]))
     return os.pathsep.join(entries)
 
 
@@ -102,7 +104,9 @@ def _set_test_source_pythonpath(env: dict[str, str]) -> None:
     source_pythonpath = _test_source_pythonpath()
     existing_entries = [
         str(Path(entry).expanduser().resolve(strict=False))
-        for entry in (env.get("PYTHONPATH") or "").split(os.pathsep)
+        # A hook with a partial environment must resolve the same plugin
+        # package as its parent, even alongside an older sibling checkout.
+        for entry in (env.get("PYTHONPATH", os.environ.get("PYTHONPATH")) or "").split(os.pathsep)
         if entry and Path(entry).expanduser().is_absolute() and Path(entry).expanduser().exists()
     ]
     entries = [entry for entry in [*existing_entries, *source_pythonpath.split(os.pathsep)] if entry]
@@ -2294,8 +2298,107 @@ def create_test_snapshot_json(url: str | None = None, **kwargs) -> dict[str, Any
     }
 
 
+def all_capture_plugins() -> list[str]:
+    """Follow the Add form so new capture plugins participate automatically."""
+    from archivebox.core.forms import AddLinkForm
+
+    plugins = sorted({p.name for _, _, group in AddLinkForm.get_plugin_groups() for p in group if not p.config.hidden})
+    assert {"dom", "singlefile", "readability", "pdf", "screenshot", "archivewebpage", "responses", "wget"} <= set(plugins)
+    return plugins
+
+
+def capture_replay_page(data_dir: Path, httpserver: HTTPServer, browser_runtime, *, depth=0, max_urls=1):
+    """Capture one article with the complete set of plugins offered by Add."""
+    url = httpserver.url_for("/")
+    # A separate script makes replay fetch a saved resource. Its button
+    # distinguishes interactive replay from a screenshot or a saved DOM.
+    # The public replay fixture has a different URL than this local capture.
+    # Preserve the article's original base for relative stylesheets and images.
+    article = f"""<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <base href="{url}">
+    <title>Reading a tide table</title>
+    <link rel="stylesheet" href="/article.css" crossorigin="anonymous">
+    <meta name="description" content="Notes &amp; &quot;draft&quot; &lt;metadata-marker&gt;">
+</head>
+<body>
+    <article>
+        <link rel="stylesheet" href="/heading.css" crossorigin="anonymous">
+        <h1>Reading a tide table</h1>
+        <p>A tide table lists the time and height of each high and low tide at a particular harbour. Start with the date and check the time zone printed above the columns. Some ports publish the whole year in standard time.</p>
+        <p>Find the two entries around the hour you plan to visit. When the later height is greater, the water is rising. The difference between the heights is the tidal range for that part of the day.</p>
+        <img src="figure.svg" alt="Moon"> <button id="caption">Change caption</button>
+        <button id="units" onclick="this.textContent = 'Feet'">Metres</button> <a href="notes.html">Notes</a>
+    </article>
+    <script>
+        console.log("tide-table-loaded");
+    </script>
+    <script src="/caption.js"></script>
+</body>
+</html>"""
+    httpserver.expect_request("/article.css").respond_with_data("article { --ink: rgb(14, 77, 96) }", content_type="text/css")
+    httpserver.expect_request("/heading.css").respond_with_data("h1 { color: var(--ink) }", content_type="text/css")
+    httpserver.expect_request("/caption.js").respond_with_data(
+        """document.getElementById('caption').onclick = function () { this.textContent = 'Caption changed'; };""",
+        content_type="application/javascript",
+    )
+    httpserver.expect_request("/").respond_with_data(article, content_type="text/html")
+    httpserver.expect_request("/notes.html").respond_with_data("<p>Notes", content_type="text/html")
+    httpserver.expect_request("/figure.svg").respond_with_data(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle r="10"/></svg>',
+        content_type="image/svg+xml",
+    )
+    httpserver.expect_request("/favicon.ico").respond_with_data(status=204)
+    httpserver.expect_request("/robots.txt").respond_with_data("User-agent: *\nAllow: /", content_type="text/plain")
+    # Discovery hooks also ask for optional site icons and platform-specific paths.
+    httpserver.expect_request(re.compile(r"/.*")).respond_with_data(status=404)
+    plugins = all_capture_plugins()
+    env = cli_env(
+        ABXPKG_LIB_DIR=str(browser_runtime["lib_dir"]),
+        CHROME_BINARY=str(browser_runtime["chrome_binary"]),
+        CHROME_HEADLESS="True",
+        CHROME_ISOLATION="snapshot",
+        NODE_PATH=str(browser_runtime["node_path"]),
+        NODE_MODULES_DIR=str(browser_runtime["node_modules_dir"]),
+        CHROMEWEBSTORE_EXTENSIONS_DIR=str(browser_runtime["lib_dir"] / "chromewebstore" / "extensions"),
+        PUBLIC_INDEX="True",
+        PERMISSIONS="public",
+        URL_ALLOWLIST="",
+        TIMEOUT="90",
+    )
+    capture = run_archivebox_cmd(
+        ["add", f"--depth={depth}", f"--max-urls={max_urls}", f"--plugins={','.join(plugins)}", url],
+        cwd=data_dir,
+        env=env,
+        timeout=600,
+    )
+    assert capture.returncode == 0, capture.stderr + capture.stdout
+    return url, env, capture
+
+
+@cache
+def captured_page() -> Path:
+    """Reuse the original HTTP response bytes across file and layout tests."""
+    # Run the real CLI once per pytest process. Consumers copy the file before
+    # changing it, so a cache refresh in one test cannot affect another.
+    data_dir = Path(tempfile.mkdtemp(dir=SESSION_DATA_DIR, prefix="replay-"))
+    init_archive(data_dir)
+    lib_dir = Path(os.environ.get("ABXPKG_LIB_DIR") or SESSION_DATA_DIR / "lib")
+    with HTTPServer(host="127.0.0.1", port=0) as server:
+        capture_replay_page(data_dir, server, resolve_browser_runtime(lib_dir))
+    (page,) = (data_dir / "archive").glob("**/responses/all/*.html")
+    assert b"<h1>Reading a tide table</h1>" in page.read_bytes()
+    return page
+
+
 @pytest.fixture
 def browser_runtime(cached_abxpkg_lib_dir):
+    return resolve_browser_runtime(cached_abxpkg_lib_dir)
+
+
+def resolve_browser_runtime(shared_lib: Path):
     from abx_plugins import get_plugins_dir
     from abx_plugins.plugins.base.utils import get_config
 
@@ -2303,7 +2406,6 @@ def browser_runtime(cached_abxpkg_lib_dir):
     # Resolve it through the same abxpkg schema/cache as capture hooks rather
     # than downloading Playwright's separate Chromium in CI. This keeps local
     # and CI runs on the supported install path without per-test cold installs.
-    shared_lib = cached_abxpkg_lib_dir
     env = cli_env(
         ABXPKG_LIB_DIR=str(shared_lib),
         CHROME_HEADLESS="True",

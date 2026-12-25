@@ -236,13 +236,13 @@ class PluginConfigFormMixin:
             if getattr(self, "system_settings", False) or name not in SYSTEM_PLUGIN_NAMES
         }
         if getattr(self, "include_core_settings", False):
-            from archivebox.config.common import config_field_metadata
+            from archivebox.config.common import config_field_metadata, plugin_execution_maps
 
             schemas["archivebox"] = {
                 "properties": {
                     key: meta["schema"]
                     for key, meta in config_field_metadata(include_execution=True).items()
-                    if meta["plugin"] == "archivebox"
+                    if (meta["plugin"] == "archivebox" or (key in plugin_execution_maps() and not getattr(self, "system_settings", False)))
                     and key.isupper()
                     and key not in CONSTANTS_CONFIG
                     and key not in excluded
@@ -317,6 +317,9 @@ class PluginConfigFormMixin:
                 self.add_error("config", f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}")
         from archivebox.config.rule_views import url_rule_errors
 
+        for key in ("DEFAULT_URL_DENYLIST", "DISCOVERED_URL_DENYLIST"):
+            for error in url_rule_errors("", merged.get(key, "")):
+                self.add_error("config", f"{key}: {error['message']}")
         for error in url_rule_errors(
             merged.get("URL_ALLOWLIST", inherited.get("URL_ALLOWLIST")) or "",
             merged.get("URL_DENYLIST", inherited.get("URL_DENYLIST")) or "",
@@ -623,8 +626,9 @@ class PluginConfigFormMixin:
 
         return {
             "key": config_key,
+            "json_rows": max(3, min(16, input_value.count("\n") + 1)) if field_kind == "json" else None,
             "label": _config_label(config_key)
-            if plugin_name == "archivebox"
+            if plugin_name == "archivebox" and not prop_schema.get("x-scope")
             else str(prop_schema.get("title") or _config_label(config_key.removeprefix(f"{plugin_name.upper()}_"))),
             "input_name": input_name,
             "kind": field_kind,

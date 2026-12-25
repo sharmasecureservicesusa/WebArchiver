@@ -32,6 +32,11 @@ ZRAM_DEVICE_NAME = re.compile(r"zram\d+")
 
 
 def snapshot_pressure(reason: str | None, *, active: int, io_full_percent: float) -> str | None:
+    # CPU "some" means at least one runnable task waited. Shared services
+    # can keep it high even when the runner is idle. It constrains parallel
+    # work, while quota exhaustion and combined pressure still stop starts.
+    if reason == "cpu stalls" and active == 0:
+        return None
     # Replay shares the capture cgroup. It can keep PSI above the parallel
     # admission threshold indefinitely even when no snapshot is running.
     # Use the HTTP saturation limit for one capture only. Mixed pressure,
@@ -301,17 +306,22 @@ class ResourceAdmission:
         }
         return limit
 
-    def concurrency_limit(self, ceiling: int, *, pressure: bool, now: float, partial_io: bool = False) -> int:
-        if pressure and partial_io:
-            # One busy mount can stall every active task. Keep serial admission
+    def concurrency_limit(self, ceiling: int, *, pressure: bool, now: float, partial_pressure: bool = False, initial: int = 1) -> int:
+        if pressure and partial_pressure:
+            # Shared services can keep pressure high. Keep serial admission
             # until a fresh PSI sample clears, without restarting the growth
             # clock on each poll. A recent hard backoff still takes precedence.
             self._concurrency = 1
+            if self._last_growth == float("-inf"):
+                self._last_growth = now
         elif pressure:
             self._concurrency = max(1, self._concurrency // 2)
             self._last_growth = now
         elif self._concurrency < ceiling and now - self._last_growth >= 10:
-            self._concurrency += 1
+            # With a memory estimate, independent plugin limits can fill
+            # several slots at once. Never jump back up after pressure.
+            target = initial if self._last_growth == float("-inf") else 1
+            self._concurrency = min(ceiling, max(target, self._concurrency + 1))
             self._last_growth = now
         return min(ceiling, self._concurrency)
 
@@ -324,6 +334,7 @@ class ResourceAdmission:
         crawl_id: str | None = None,
         minimum_free: int = 0,
         active_memory: int | None = None,
+        initial: int = 1,
     ) -> int:
         slots, _ = self.snapshot_slot_decision(
             configured,
@@ -332,6 +343,7 @@ class ResourceAdmission:
             crawl_id=crawl_id,
             minimum_free=minimum_free,
             active_memory=active_memory,
+            initial=initial,
         )
         return slots
 
@@ -344,20 +356,22 @@ class ResourceAdmission:
         crawl_id: str | None = None,
         minimum_free: int = 0,
         active_memory: int | None = None,
+        initial: int = 1,
     ) -> tuple[int, str | None]:
-        # A partial I/O stall permits one capture. Keep the actual sample for
+        # Partial pressure permits one capture. Keep the actual sample for
         # diagnostics even when it only blocks the parallel slots.
         measured = self.resource_pressure()
         io_full_percent = self._pressure_percent.get("io", 100)
         pressure = snapshot_pressure(measured, active=active, io_full_percent=io_full_percent)
-        headroom = self.memory_headroom(
-            minimum_free=minimum_free,
-            idle_requirement=snapshot_memory_requirement(observed_cost or 0, active=False) if not active else 0,
-        )
+        partial = measured is not None and snapshot_pressure(measured, active=0, io_full_percent=io_full_percent) is None
+        # Both the hook and the parallel admission check need the same
+        # estimate. Only count bytes still needed to fill the current window.
+        cost = observed_cost or 0
+        required = max(0, configured - active) * cost + max(0, active * cost - max(0, active_memory or 0))
+        headroom = self.memory_headroom(minimum_free=minimum_free, required_memory=required)
         if pressure or headroom <= 0:
             reason = pressure or f"memory headroom {headroom} bytes"
-            partial_io = headroom > 0 and measured == "io stalls" and io_full_percent < IO_SATURATION_PERCENT
-            self.concurrency_limit(configured, pressure=True, now=time.monotonic(), partial_io=partial_io)
+            self.concurrency_limit(configured, pressure=True, now=time.monotonic(), partial_pressure=partial and headroom > 0)
             io_stall = self.io_stall_diagnostic if "io stalls" in reason.split(", ") else ""
             logging.getLogger(__name__).warning(
                 "Capture admission deferred for crawl %s: %s (active=%s slots=0 adaptive=%s)",
@@ -375,12 +389,12 @@ class ResourceAdmission:
         slots = self.slots_for_headroom(configured, active, observed_cost, headroom, active_memory=active_memory)
         first_slot = int(active == 0)
         parallel_headroom = None
-        # Partial I/O pressure already rules out parallel work. Only sample
+        # Partial pressure already rules out parallel work. Only sample
         # the HTTP reserve when it can affect the admission decision.
-        if slots > first_slot and not self._io_stalled:
+        if slots > first_slot and not partial:
             # Cache reclaim and swap can let a capture run, but parallel
             # captures must leave the RAM that HTTP already reserves.
-            parallel_headroom = self.http_memory_headroom(minimum_free=minimum_free)
+            parallel_headroom = self.http_memory_headroom(minimum_free=minimum_free, required_memory=required)
             parallel_slots = self.slots_for_headroom(configured, active, observed_cost, parallel_headroom, active_memory=active_memory)
             slots = min(slots, max(first_slot, parallel_slots))
         # Only grow into slots that fit. While captures are running, their
@@ -391,9 +405,10 @@ class ResourceAdmission:
             self._concurrency = min(self._concurrency, capacity)
         ceiling = self.concurrency_limit(
             capacity,
-            pressure=self._io_stalled,
+            pressure=partial,
             now=time.monotonic(),
-            partial_io=self._io_stalled,
+            partial_pressure=partial,
+            initial=initial,
         )
         slots = max(0, ceiling - active)
         if ceiling != previous_limit or slots < max(0, configured - active):
@@ -439,7 +454,7 @@ class ResourceAdmission:
             slots = min(slots, affordable)
         return slots
 
-    def http_memory_headroom(self, *, minimum_free: int = 0, gaps: dict[str, int] | None = None) -> int:
+    def http_memory_headroom(self, *, minimum_free: int = 0, required_memory: int = 0, gaps: dict[str, int] | None = None) -> int:
         from archivebox.config.django import CONFIG
 
         return self.memory_headroom(
@@ -447,6 +462,7 @@ class ResourceAdmission:
             include_swap=False,
             respect_high=True,
             reserve_fraction=0.1,
+            required_memory=required_memory,
             gaps=gaps,
         )
 
@@ -454,7 +470,7 @@ class ResourceAdmission:
         self,
         *,
         minimum_free: int = 0,
-        idle_requirement: int = 0,
+        required_memory: int = 0,
         include_swap: bool = True,
         respect_high: bool = False,
         reserve_fraction: float = 0,
@@ -470,7 +486,7 @@ class ResourceAdmission:
             host_ram_available = meminfo["MemAvailable"]
             host_ram_total = meminfo["MemTotal"]
         except (OSError, ValueError, KeyError):
-            idle_requirement = 0
+            required_memory = 0
             host_swap_free = 0 if sys.platform.startswith("linux") or not include_swap else psutil.swap_memory().free
             memory = psutil.virtual_memory()
             host_ram_available, host_ram_total = memory.available, memory.total
@@ -488,15 +504,15 @@ class ResourceAdmission:
             return 0
 
         available = host_gap + host_swap_free
-        # An idle ZFS host can keep clean data in ARC indefinitely. Only use
-        # it to fill a shortfall for the first capture, after checking the
-        # real hook reserve and before applying every cgroup limit below.
-        if available < idle_requirement and sys.platform.startswith("linux"):
+        # Linux can exclude clean ZFS data from MemAvailable even during a
+        # crawl. Count only the reclaimable shortfall after checking the real
+        # RAM reserve and before applying every cgroup limit below.
+        if available < required_memory and sys.platform.startswith("linux"):
             try:
                 pc_percent = int(Path("/sys/module/zfs/parameters/zfs_arc_pc_percent").read_text())
                 lines = Path("/proc/spl/kstat/zfs/arcstats").read_text().splitlines()[2:]
                 arc = {name: int(value) for name, _, value in (line.split() for line in lines)}
-                available += min(idle_requirement - available, zfs_arc_reclaimable_bytes(meminfo, arc, pc_percent))
+                available += min(required_memory - available, zfs_arc_reclaimable_bytes(meminfo, arc, pc_percent))
             except (OSError, KeyError, ValueError):
                 # ZFS is optional and some versions omit the eviction counters.
                 pass
@@ -548,6 +564,8 @@ class ResourceAdmission:
 
     def sample_process_tree_memory(self) -> ProcessTreeMemorySample | None:
         """Measure RAM and swap attributable to this runner and its children."""
+        started = time.monotonic()
+        cpu = time.thread_time()
         # Learn only this runner's process tree. Sibling web/importer processes
         # consume shared headroom, but their growth is not a capture's cost.
         try:
@@ -590,7 +608,18 @@ class ResourceAdmission:
                 rss_fallback_bytes += child.memory_info().rss
             except (psutil.Error, OSError):
                 continue
-        return ProcessTreeMemorySample(time.time_ns(), pss_bytes, swap_bytes, rss_fallback_bytes)
+        sample = ProcessTreeMemorySample(time.time_ns(), pss_bytes, swap_bytes, rss_fallback_bytes)
+        # Page-table walks can compete with the browser for CPU. Compare
+        # elapsed time to the sampling thread's actual CPU consumption.
+        elapsed = time.monotonic() - started
+        if elapsed >= 1 or os.environ.get("ARCHIVEBOX_PERF_TRACE") == "1":
+            logging.getLogger(__name__).info(
+                "PERF_TRACE label=sample_process_tree_memory processes=%d ms=%.1f cpu_ms=%.1f",
+                len(processes),
+                elapsed * 1000,
+                (time.thread_time() - cpu) * 1000,
+            )
+        return sample
 
     def observe_stalls(self, source: str, total: int, avg10: float, sampled_at: float, threshold: float) -> bool:
         previous = self._stalls.get(source)
@@ -639,12 +668,14 @@ class ResourceAdmission:
         if required_memory is not None:
             available = self.memory_headroom(
                 minimum_free=minimum_free,
-                idle_requirement=required_memory if active_snapshots == 0 else 0,
+                required_memory=required_memory,
             )
             if available <= 0 or available < required_memory:
                 return f"memory headroom {available} bytes below capture requirement {required_memory} bytes"
         now = time.monotonic()
-        if now - self._checked_at >= RESOURCE_RECHECK_SECONDS:
+        # Compare deadlines directly. Subtracting two monotonic timestamps
+        # can round the scheduled interval down and keep stale PSI for a cycle.
+        if now >= self._checked_at + RESOURCE_RECHECK_SECONDS:
             self._sample_pressure(now)
         # Reuse the measurement, never the decision for a different number of
         # active snapshots. HTTP and diagnostics still see the unfiltered sample.

@@ -8,7 +8,7 @@ from django.db import transaction
 from django.urls import reverse
 
 from archivebox.api.models import Rule
-from archivebox.core.models import Folder, Snapshot, Tag
+from archivebox.core.models import ArchiveResult, Folder, Snapshot, Tag
 from archivebox.crawls.models import Crawl
 from archivebox.tests.conftest import ADMIN_TEST_HOST, api_client_request
 from archivebox.tests.test_webhook_views import post, webhook_input
@@ -284,6 +284,7 @@ def test_editor_persists_and_validates_tag_scope(admin_client, signal):
 
 
 def test_membership_rule_pickers_in_browser(live_server, browser_runtime, admin_user):
+    from importlib import import_module
     from urllib.parse import urlsplit
 
     from playwright.sync_api import expect, sync_playwright
@@ -294,6 +295,20 @@ def test_membership_rule_pickers_in_browser(live_server, browser_runtime, admin_
     machine.save(update_fields=["config"])
 
     tag = Tag.objects.create(name="Architecture research")
+    url = "https://github.com/ArchiveBox/ArchiveBox/wiki/ArchiveBox-Architecture-Diagrams"
+    paper = Snapshot.objects.create(crawl=Crawl.objects.create(urls=url), url=url, title="Reading ArchiveBox Architecture")
+    paper.tags.add(tag)
+    fixture = import_module("archivebox.api.migrations.0010_tag_blocked_snapshots")
+    Rule.objects.get_or_create(pk=fixture.PK, defaults={"name": fixture.NAME, **fixture.DEFAULTS})
+    limited = Snapshot.objects.create(crawl=paper.crawl, url="https://httpbin.org/status/429", title="", status="sealed", retry_at=None)
+    ArchiveResult.objects.create(
+        snapshot=limited,
+        plugin="headers",
+        status="succeeded",
+        output_str="headers/headers.json",
+        output_json={"status": 429},
+    )
+    ArchiveResult.objects.create(snapshot=paper, plugin="chrome", status="succeeded", output_str="page loaded http=200")
     parent = Folder.objects.create(name="Library")
     folder = Folder.objects.create(name="Reading smart", parent=parent, rules={"query": "title:Reading"})
     destination = Folder.objects.create(name="Reading shelf", parent=parent)
@@ -307,6 +322,20 @@ def test_membership_rule_pickers_in_browser(live_server, browser_runtime, admin_
         page.locator("#id_password").fill("testpassword")
         page.locator('input[type="submit"]').click()
         page.goto(f"{admin_url}/admin/rules/")
+        page.locator("#hook-rows tr").filter(has_text=fixture.NAME).click()
+        expect(page.get_by_role("radio", name="Capture completed", exact=True)).to_be_checked()
+        expect(page.locator("#match-count")).to_have_text("1 match")
+        expect(page.locator("#preview")).to_contain_text("Add tags: blocked")
+        periodic = page.get_by_role("radio", name="Periodic", exact=True)
+        periodic.check()
+        expect(page.locator("#match-fields")).to_be_visible()
+        page.get_by_role("radio", name="Capture completed", exact=True).check()
+        expect(periodic).not_to_be_checked()
+        expect(page.get_by_role("checkbox", name="Check periodically")).to_have_count(0)
+        expect(page.locator("#match-count")).to_have_text("1 match")
+        expect(page.locator("#preview")).to_contain_text(limited.url)
+        page.get_by_role("combobox", name="Save rule").select_option(label="Match new records going forward")
+        expect(page.locator("#save-state")).to_have_text("Saved")
         page.get_by_role("button", name="New rule", exact=True).click()
 
         for event in ("Tagged", "Untagged", "Added to folder", "Removed from folder"):
@@ -342,14 +371,34 @@ def test_membership_rule_pickers_in_browser(live_server, browser_runtime, admin_
                 expect(action.get_by_role("button", name="Library / Reading shelf")).to_be_visible()
                 expect(action.get_by_role("button", name="Library / Reading smart")).to_have_count(0)
                 action.get_by_role("button", name="Library / Reading shelf").click()
-            page.get_by_role("button", name="Save rule", exact=True).click()
+            save = page.get_by_role("combobox", name="Save rule", exact=True)
+            expect(save).to_contain_text("Also apply to all existing records")
+            save.select_option(label="Match new records going forward")
+            expect(page.locator("#save-state")).to_have_text("Saved")
             expect(page.locator("#toast")).to_have_text("Rule saved")
             page.reload()
             expect(page.locator("#scope-field").get_by_role("combobox")).to_contain_text(choice)
+            expect(page.locator("#preview")).to_contain_text("1 match")
+            expect(page.locator("#preview")).to_contain_text(paper.title)
+            expect(save).to_be_visible()
+            expect(page.get_by_role("button", name="Run on old records")).to_have_count(0)
+            expect(page.get_by_role("button", name="Preview", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Dry run", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Run now", exact=True)).to_have_count(0)
+            row = page.locator("#hook-rows tr").filter(has_text=f"{event} rule")
+            label = row.locator(".scope-label")
+            expect(label).to_contain_text("Snapshot")
+            expect(label).to_contain_text(tag.name if event == "Tagged" else folder.name)
             page.get_by_role("button", name="Close editor", exact=True).click()
+            page.set_viewport_size({"width": 390, "height": 844})
+            expect(label).to_be_in_viewport(ratio=1)
+            expect(row.locator(".event-cell")).to_be_in_viewport(ratio=1)
+            page.set_viewport_size({"width": 1280, "height": 900})
             page.get_by_role("button", name="New rule", exact=True).click()
         browser.close()
 
+    assert Rule.objects.get(pk=fixture.PK).actions == fixture.DEFAULTS["actions"]
+    assert not limited.tags.exists()
     tagged = Rule.objects.get(name="Tagged rule")
     assert tagged.signal == "TAGGED"
     assert tagged.relationship == str(tag.pk) and tagged.folder_id is None

@@ -51,7 +51,7 @@ def test_metrics_scope_finished_attempts_and_cached_read_only_access(admin_user,
     assert other_snapshot.modified_at >= now
 
     summary = await_metrics(admin_user)
-    assert summary["throughput"] == {"last_hour": 3, "last_30_minutes": 2}
+    assert summary["throughput"] == {"successful": 0, "last_hour": 3, "last_30_minutes": 2}
     system = summary["system"]
     assert system["cpu_count"] > 0
     assert len(system["load_avg"]) == 3
@@ -61,10 +61,10 @@ def test_metrics_scope_finished_attempts_and_cached_read_only_access(admin_user,
     from archivebox.progressmonitor.metrics import system_metrics_path
 
     assert json.loads(system_metrics_path().read_text()) == system
-    assert await_metrics(admin_user, crawl_id=str(crawl.pk))["throughput"] == {"last_hour": 2, "last_30_minutes": 1}
-    assert await_metrics(admin_user, snapshot_id=str(snapshot.pk))["throughput"] == {"last_hour": 1, "last_30_minutes": 1}
-    assert await_metrics(other)["throughput"] == {"last_hour": 1, "last_30_minutes": 1}
-    assert await_metrics(other, crawl_id=str(crawl.pk))["throughput"] == {"last_hour": 0, "last_30_minutes": 0}
+    assert await_metrics(admin_user, crawl_id=str(crawl.pk))["throughput"] == {"successful": 0, "last_hour": 2, "last_30_minutes": 1}
+    assert await_metrics(admin_user, snapshot_id=str(snapshot.pk))["throughput"] == {"successful": 0, "last_hour": 1, "last_30_minutes": 1}
+    assert await_metrics(other)["throughput"] == {"successful": 0, "last_hour": 1, "last_30_minutes": 1}
+    assert await_metrics(other, crawl_id=str(crawl.pk))["throughput"] == {"successful": 0, "last_hour": 0, "last_30_minutes": 0}
 
     with CaptureQueriesContext(connection) as queries:
         started = time.process_time()
@@ -75,7 +75,64 @@ def test_metrics_scope_finished_attempts_and_cached_read_only_access(admin_user,
     Snapshot.objects.filter(pk=snapshot.pk).update(status="queued", downloaded_at=None)
     assert progress_metrics(admin_user) == summary
     cache.clear()
-    assert await_metrics(admin_user)["throughput"] == {"last_hour": 2, "last_30_minutes": 1}
+    assert await_metrics(admin_user)["throughput"] == {"successful": 0, "last_hour": 2, "last_30_minutes": 1}
+
+
+def test_progress_uses_frozen_plugin_selection_without_worker_cache(client, admin_user, crawl, snapshot):
+    from archivebox.core.models import ArchiveResult, Snapshot
+    from archivebox.crawls.models import Crawl
+    from archivebox.plugins.discovery import get_enabled_plugins, get_plugin_catalog
+
+    catalog = get_plugin_catalog()
+    now = timezone.now()
+    Crawl.objects.filter(pk=crawl.pk).update(status="started", config={"PLUGINS": ",".join(catalog.keys())})
+    Snapshot.objects.filter(pk=snapshot.pk).update(status="started", retry_at=now + timedelta(minutes=5))
+    ArchiveResult.objects.create(
+        snapshot=snapshot,
+        plugin="chrome",
+        hook_name="on_Snapshot__30_chrome_navigate",
+        status="succeeded",
+        start_ts=now,
+        end_ts=now,
+    )
+    client.force_login(admin_user)
+    response = client.get("/progress.json", {"snapshot_id": str(snapshot.pk)}, HTTP_HOST=ADMIN_TEST_HOST)
+    row = response.json()["active_crawls"][0]["active_snapshots"][0]
+    # Explicitly selecting every plugin includes opt-in hooks omitted by
+    # the catalog's default selection.
+    assert row["total_plugins"] == sum(len(plugin.filter_hooks("Snapshot")) for plugin in catalog.values())
+    assert row["completed_plugins"] == 1
+    assert row["progress"] == 100 // row["total_plugins"]
+
+    # The default selection is stored as an empty string. A different
+    # node serving the next poll must know what still has to run.
+    config = {**crawl.config, "PLUGINS": ""}
+    Crawl.objects.filter(pk=crawl.pk).update(config=config)
+    response = client.get("/progress.json", {"snapshot_id": str(snapshot.pk)}, HTTP_HOST=ADMIN_TEST_HOST)
+    row = response.json()["active_crawls"][0]["active_snapshots"][0]
+    expected = len(catalog.hooks("Snapshot", names=get_enabled_plugins(config=config)))
+    assert expected > 1
+    assert row["total_plugins"] == expected
+    assert row["progress"] == 100 // expected
+
+
+def test_navigation_failures_count_pages_once(admin_user, snapshot):
+    from archivebox.core.models import ArchiveResult, Snapshot
+
+    now = timezone.now()
+    Snapshot.objects.filter(pk=snapshot.pk).update(status="sealed", downloaded_at=now)
+    for plugin, hook in [("chrome", "30_chrome_navigate"), ("screenshot", "50_screenshot"), ("dom", "51_dom")]:
+        ArchiveResult.objects.create(
+            snapshot=snapshot,
+            plugin=plugin,
+            hook_name=f"on_Snapshot__{hook}",
+            status="failed",
+            start_ts=now,
+            end_ts=now,
+        )
+    cache.clear()
+    rate = await_metrics(admin_user, snapshot_id=str(snapshot.pk))["throughput"]
+    assert rate == {"successful": 0, "last_hour": 1, "last_30_minutes": 1, "navigation_failures": 1}
 
 
 def test_live_system_stats_reads_real_counters_without_database(tmp_path):
@@ -135,6 +192,26 @@ def test_recent_capture_nodes(admin_user):
     assert await_metrics(admin_user)["nodes"]["label"] == "1/2 nodes healthy | 1 stale stats"
 
 
+def test_progress_recognizes_idle_peer_until_heartbeat_expires(admin_client, admin_user):
+    from archivebox.core.takeover_util import RUNNER_ACTIVE_WORKER_TYPE
+    from archivebox.machine.models import Machine, Process
+    from archivebox.tests.test_ui_admin_links import _create_machine
+    from archivebox.workers.models import ACTIVE_STATE_LEASE_SECONDS
+
+    local, peer = Machine.current(), _create_machine()
+    Process.objects.create(machine=local, process_type="hook")
+    runner = Process.objects.create(machine=peer, process_type="orchestrator", worker_type=RUNNER_ACTIVE_WORKER_TYPE, status="running")
+    for live in (True, False):
+        if not live:
+            Process.objects.filter(pk=runner.pk).update(modified_at=timezone.now() - timedelta(seconds=ACTIVE_STATE_LEASE_SECONDS + 1))
+        cache.clear()
+        for params in ({}, {"poll": 1, "tree": 0}):
+            payload = admin_client.get("/progress.json", params, HTTP_HOST=ADMIN_TEST_HOST).json()
+            assert payload["orchestrator_running"] is live
+            assert payload["orchestrator_pid"] is None
+        assert bool(await_metrics(admin_user)["nodes"]) is live
+
+
 def test_browser_reuses_telemetry_between_real_samples(admin_user, crawl, live_server, browser_runtime, tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from urllib.parse import parse_qs, urlsplit
@@ -151,8 +228,8 @@ def test_browser_reuses_telemetry_between_real_samples(admin_user, crawl, live_s
     machine.save(update_fields=["config"])
     peer = _create_machine()
     stats = {"sampled_at": time.time(), "cpu_count": 4, "cpu_load": [1, 2, 3], "mem_virt_used_pct": 50}
-    for node, free in [(machine, 25), (peer, 0.5)]:
-        Machine.objects.filter(pk=node.pk).update(stats={**stats, "disk_data_free_gb": free})
+    for node, name, free in [(machine, "lime", 25), (peer, "lemon", 0.5)]:
+        Machine.objects.filter(pk=node.pk).update(stats={**stats, "node": name, "disk_data_free_gb": free})
         Process.objects.create(machine=node, process_type="hook")
     cache.clear()
     with sync_playwright() as playwright:
@@ -169,7 +246,19 @@ def test_browser_reuses_telemetry_between_real_samples(admin_user, crawl, live_s
             nodes = page.locator("#metric-nodes")
             expect(nodes).to_be_visible()
             expect(nodes).to_have_text("1/2 nodes healthy | 1 low disk")
-            assert "test-host" in nodes.get_attribute("title")
+            assert "test-host" in nodes.get_attribute("aria-label")
+            tooltip = page.locator("#metric-nodes-tooltip")
+            nodes.hover()
+            expect(tooltip).to_be_visible()
+            expect(tooltip).to_contain_text(f"lime ({machine.hostname}) · healthy")
+            expect(tooltip).to_contain_text("lemon (test-host) · low disk")
+            tooltip.screenshot(path=str(tmp_path / "node-tooltip.png"))
+            resources.hover()
+            expect(tooltip).to_be_hidden()
+            nodes.focus()
+            expect(tooltip).to_be_visible()
+            nodes.press("Escape")
+            expect(tooltip).to_be_hidden()
             page.locator("#progress-monitor .header-bar").screenshot(path=str(tmp_path / "nodes.png"))
             before = resources.text_content()
             page.evaluate("""() => {
@@ -316,24 +405,26 @@ def test_large_crawl_cached_progress_workload(client, admin_user, crawl):
 
 
 @pytest.mark.parametrize(
-    ("queued", "completed", "label"),
+    ("active", "queued", "completed", "label"),
     [
-        (15, 60, "15 queued (~15min)"),
-        (870, 60, "870 queued (~14hr 30min)"),
-        (1501, 60, "1,501 queued (~1d 1hr 1min)"),
-        (15, 56, "15 queued (~17min)"),
-        (15, 0, "15 queued"),
-        (0, 60, "0 queued"),
+        (1, 15, 60, "1 - 15 queued (~15min)"),
+        (1, 15, 290, "1 - 15 queued (~4min)"),
+        (1, 870, 60, "1 - 870 queued (~14hr 30min)"),
+        (1, 1501, 60, "1 - 1,501 queued (~1d 1hr 1min)"),
+        (0, 15, 56, "0 - 15 queued (~17min)"),
+        (0, 15, 0, "0 - 15 queued"),
+        (1, 0, 60, "1 - 0 queued"),
+        (0, 0, 2, "0 queued"),
     ],
 )
-def test_queue_eta_from_real_completion_rate(admin_user, crawl, live_server, browser_runtime, queued, completed, label):
+def test_queue_eta_from_real_completion_rate(admin_user, crawl, live_server, browser_runtime, active, queued, completed, label):
     from urllib.parse import urlsplit
     from playwright.sync_api import sync_playwright, expect
-    from archivebox.core.models import Snapshot
-    from archivebox.machine.models import Machine
+    from archivebox.core.models import ArchiveResult, Snapshot
+    from archivebox.machine.models import Machine, Process
 
     now = timezone.now()
-    Snapshot.objects.bulk_create(
+    snapshots = Snapshot.objects.bulk_create(
         [
             Snapshot(
                 crawl=crawl,
@@ -345,8 +436,50 @@ def test_queue_eta_from_real_completion_rate(admin_user, crawl, live_server, bro
             for index in range(completed + queued)
         ],
     )
+    if active:
+        capture = Snapshot.objects.create(crawl=crawl, url="https://archivebox.io/tests/", status="started")
+        Process.objects.create(
+            machine=Machine.current(),
+            process_type="binary",
+            pwd=str(capture.output_dir),
+            status="running",
+            started_at=now,
+        )
+    # An error page can still save HTML. Several successful outputs on one
+    # page count once, and the failed loads only advance the queue ETA.
+    ArchiveResult.objects.bulk_create(
+        [
+            ArchiveResult(
+                snapshot=row,
+                plugin=plugin,
+                hook_name=f"on_Snapshot__{hook}",
+                status="succeeded",
+                output_size=size,
+                start_ts=row.downloaded_at,
+                end_ts=row.downloaded_at,
+            )
+            for i, row in enumerate(snapshots[:completed])
+            for plugin, hook, size in [
+                ("singlefile", "50_singlefile", 8192),
+                ("dom", "51_dom", 500),
+                *([("chrome", "30_chrome_navigate", 0)] if i >= 2 else []),
+            ]
+        ],
+    )
+    for snapshot in snapshots[: min(completed, 2)]:
+        ArchiveResult.objects.create(
+            snapshot=snapshot,
+            plugin="chrome",
+            hook_name="on_Snapshot__30_chrome_navigate",
+            status="failed",
+            start_ts=snapshot.downloaded_at,
+            end_ts=snapshot.downloaded_at,
+        )
     cache.clear()
-    assert await_metrics(admin_user)["throughput"]["last_hour"] == completed
+    throughput = await_metrics(admin_user)["throughput"]
+    assert throughput["last_hour"] == completed
+    successful = max(0, completed - 2)
+    assert throughput["successful"] == successful
     port = urlsplit(live_server.url).port
     machine = Machine.current()
     machine.config = {**machine.config, "BASE_URL": f"http://archivebox.localhost:{port}"}
@@ -364,9 +497,16 @@ def test_queue_eta_from_real_completion_rate(admin_user, crawl, live_server, bro
             page.locator("#id_password").fill("testpassword")
             page.locator('input[type="submit"]').click()
             page.wait_for_url(f"{origin}/admin/")
-            expect(page.locator("#orchestrator-text")).to_have_text(f"0 - {label}")
-            expect(page.locator("#metric-throughput")).to_be_visible()
-            expect(page.locator("#metric-throughput")).to_contain_text(f"{completed} URLs/hr")
+            expect(page.locator("#orchestrator-text")).to_have_text(label)
+            rate = page.locator("#metric-throughput")
+            expect(rate).to_be_visible()
+            if active and successful:
+                expect(rate).to_have_text(f"{successful} URLs/hr ~{int(3600 / successful + 0.5)}s/URL")
+            else:
+                expect(rate).to_have_text("0 URLs/hr")
+            if completed:
+                assert f"{completed} attempts, 2 Chrome navigation failures" in rate.get_attribute("title")
+                assert "stale" not in rate.get_attribute("class").split()
         finally:
             browser.close()
 

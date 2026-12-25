@@ -29,6 +29,7 @@ from .conftest import (
     start_archivebox_server,
     stop_server,
     wait_for_live_api,
+    wait_for_snapshot_capture,
 )
 
 
@@ -151,6 +152,40 @@ def test_create_crawl_preserves_explicit_parser(client, api_headers):
 
     assert response.status_code == 200, response.content
     assert Crawl.objects.get().config["PARSER"] == "txt"
+
+
+def test_start_queued_crawl_prioritizes_pending_work(client, api_admin_user, api_headers):
+    from archivebox.workers.runner import _next_queued_crawl_snapshot_id
+
+    later = timezone.now() + timedelta(hours=1)
+    crawl = Crawl.objects.create(urls="https://www.python.org/", created_by=api_admin_user, retry_at=later)
+    done = Snapshot.objects.create(crawl=crawl, url=crawl.urls, status="sealed", retry_at=None)
+    pending = Snapshot.objects.create(crawl=crawl, url="https://www.python.org/about/", retry_at=later)
+    other = Crawl.objects.create(urls="https://go.dev/", created_by=api_admin_user)
+    Snapshot.objects.create(crawl=other, url=other.urls)
+
+    def start(job):
+        return client.patch(f"/api/v1/crawls/crawl/{job.pk}", data={"action": "start"}, content_type="application/json", **api_headers)
+
+    response = start(crawl)
+    assert response.status_code == 200, response.content
+    crawl.refresh_from_db()
+    pending.refresh_from_db()
+    done.refresh_from_db()
+    assert crawl.status == "queued" and crawl.retry_at == pending.retry_at <= timezone.now()
+    assert done.status == "sealed" and done.retry_at is None
+    due = Snapshot.objects.filter(status="queued", retry_at__lte=timezone.now())
+    assert _next_queued_crawl_snapshot_id(due) == pending.pk
+
+    fresh = Crawl.objects.create(urls="https://www.djangoproject.com/", created_by=api_admin_user, retry_at=later)
+    assert start(fresh).status_code == 200
+    fresh.refresh_from_db()
+    assert pending.retry_at < fresh.retry_at <= timezone.now()
+    assert _next_queued_crawl_snapshot_id(due) is None  # runner takes the unparsed parent first
+    assert fresh.pause()
+    assert start(fresh).status_code == 409
+    fresh.refresh_from_db()
+    assert fresh.status == "paused"
 
 
 def test_crawl_pause_wins_over_concurrent_runner_lease(api_admin_user):
@@ -580,6 +615,91 @@ def test_rest_crawl_delete_removes_crawl_and_snapshot_output_dirs(client, api_ad
     assert not ArchiveResult.objects.filter(pk=result.pk).exists()
     assert not crawl_dir.exists()
     assert not snapshot_dir.exists()
+
+
+@pytest.mark.timeout(120)
+def test_cancel_waiting_snapshot_releases_lease_while_same_host_is_busy(initialized_archive, blocking_http_server, recursive_test_site):
+    from time import sleep
+
+    port = get_free_port()
+    env = cli_env(
+        live=True,
+        server=True,
+        port=port,
+        PLUGINS="wget",
+        SAVE_WGET="True",
+        CRAWL_MAX_CONCURRENT_SNAPSHOTS="2",
+        CRAWL_ALGORITHM="urls-all-at-once",
+    )
+    token = create_admin_and_token(initialized_archive)
+    try:
+        start_archivebox_server(initialized_archive, port=port, env=env)
+        wait_for_live_api(port)
+        # The first capture gives admission a real memory measurement before it can overlap the next two.
+        urls = [recursive_test_site["root_url"], blocking_http_server.url, blocking_http_server.url + "next"]
+        added = live_api_request(port, "post", "/api/v1/cli/add", api_token=token, json={"urls": urls, "depth": 0, "plugins": "wget"})
+        assert added.status_code == 200, added.text
+        assert blocking_http_server.request_started.wait(35)
+        with use_archivebox_db(initialized_archive):
+            crawl = Crawl.objects.get(id=added.json()["result"]["crawl_id"])
+            deadline = monotonic() + 10
+            while crawl.snapshot_set.filter(status="started").count() != 2 and monotonic() < deadline:
+                sleep(0.05)
+            assert crawl.snapshot_set.filter(status="started").count() == 2
+            busy = ArchiveResult.objects.get(snapshot__crawl=crawl, snapshot__status="started", plugin="wget").snapshot_id
+            waiting = crawl.snapshot_set.filter(status="started").exclude(pk=busy).get()
+            response = live_api_request(port, "patch", f"/api/v1/core/snapshot/{waiting.pk}", api_token=token, json={"action": "cancel"})
+            assert response.status_code == 200, response.text
+            deadline = monotonic() + 4
+            waiting.refresh_from_db()
+            while waiting.retry_at and monotonic() < deadline:
+                sleep(0.05)
+                waiting.refresh_from_db()
+            assert waiting.status == "sealed" and waiting.retry_at is None
+            assert not ArchiveResult.objects.filter(snapshot=waiting, plugin="wget").exists()
+            assert not blocking_http_server.request_peer_closed()
+    finally:
+        blocking_http_server.release_response.set()
+        stop_server(initialized_archive)
+
+
+@pytest.mark.timeout(120)
+def test_cancel_one_snapshot_stops_wget_and_runs_next_url(initialized_archive, blocking_http_server, recursive_test_site):
+    port = get_free_port()
+    env = cli_env(live=True, server=True, port=port, PLUGINS="wget", SAVE_WGET="True", MAX_CONCURRENT_SNAPSHOTS="1")
+    token = create_admin_and_token(initialized_archive)
+    next_url = recursive_test_site["root_url"]
+    try:
+        start_archivebox_server(initialized_archive, port=port, env=env)
+        wait_for_live_api(port)
+        added = live_api_request(
+            port,
+            "post",
+            "/api/v1/cli/add",
+            api_token=token,
+            json={"urls": [blocking_http_server.url, next_url], "depth": 0, "plugins": "wget"},
+        )
+        assert added.status_code == 200, added.text
+        assert blocking_http_server.request_started.wait(35)
+        with use_archivebox_db(initialized_archive):
+            crawl = Crawl.objects.get(id=added.json()["result"]["crawl_id"])
+            blocked = crawl.snapshot_set.get(url=blocking_http_server.url)
+            assert crawl.snapshot_set.get(url=next_url).status == "queued"
+
+        deadline = monotonic() + 4
+        response = live_api_request(port, "patch", f"/api/v1/core/snapshot/{blocked.pk}", api_token=token, json={"action": "cancel"})
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "sealed"
+        assert blocking_http_server.request_peer_closed(timeout=max(0, deadline - monotonic()))
+        assert "Root" in wait_for_snapshot_capture(initialized_archive, next_url, timeout=40)
+        with use_archivebox_db(initialized_archive):
+            blocked.refresh_from_db()
+            assert blocked.status == "sealed" and blocked.retry_at is None and blocked.downloaded_at is None
+            assert (blocked.output_dir / "index.jsonl").stat().st_size > 0
+        assert not blocking_http_server.release_response.is_set()
+    finally:
+        blocking_http_server.release_response.set()
+        stop_server(initialized_archive)
 
 
 @pytest.mark.timeout(120)

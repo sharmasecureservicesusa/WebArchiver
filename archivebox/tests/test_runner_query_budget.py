@@ -10,6 +10,86 @@ from django.utils import timezone
 pytestmark = pytest.mark.django_db(transaction=True)
 
 
+def test_full_seed_batch_does_not_reread_the_url_queue_on_completion(admin_user):
+    from archivebox.crawls.models import Crawl
+    from archivebox.services.snapshot_service import _crawl_limit_stop_reason
+
+    urls = ["https://www.postgresql.org/", "https://www.djangoproject.com/"]
+    crawl = Crawl.objects.create(
+        urls="\n".join(urls),
+        created_by=admin_user,
+        config={"CRAWL_MAX_URLS": len(urls), "CRAWL_MAX_SIZE": 0, "CRAWL_TIMEOUT": 0},
+    )
+    assert len(crawl.create_discovered_snapshots(None, [{"url": url} for url in urls], depth=0)) == len(urls)
+    assert crawl.limit_stop_reason() == "crawl_max_urls"
+    with CaptureQueriesContext(connection) as queries:
+        reason = _crawl_limit_stop_reason(crawl)
+    assert not any('FROM "core_snapshot"' in query["sql"] for query in queries)
+    assert reason == ""
+
+
+def test_seed_batch_inherits_crawl_defaults_in_one_insert(admin_user):
+    from archivebox.core.models import Snapshot
+    from archivebox.crawls.models import Crawl
+
+    urls = ["https://arxiv.org/abs/1706.02633", "https://www.djangoproject.com/", "https://www.postgresql.org/"]
+    crawl = Crawl.objects.create(urls="\n".join(urls), created_by=admin_user, tags_str="reading", config={"PERMISSIONS": "private"})
+    with CaptureQueriesContext(connection) as queries:
+        snapshots = crawl.create_discovered_snapshots(None, [{"url": url} for url in urls], depth=0)
+
+    assert [snapshot.url for snapshot in snapshots] == urls
+    assert list(Snapshot.objects.filter(crawl=crawl).order_by("id").values_list("url", "permissions", "tags__name")) == [
+        (url, "private", "reading") for url in urls
+    ]
+    assert len([q for q in queries if q["sql"].startswith("INSERT") and 'INTO "core_snapshot" ' in q["sql"]]) == 1
+
+
+def test_public_seed_batch_resolves_once_per_host_before_writing(initialized_archive):
+    from archivebox.tests.conftest import cli_env, run_archivebox_cmd
+
+    # Python audit hooks live until process exit. Observe the real resolver
+    # and SQLite connection in a fresh CLI process without changing either.
+    script = """
+import sys
+from django.db import connection
+from archivebox.core.models import Snapshot
+from archivebox.crawls.models import Crawl
+from archivebox.misc.util import is_public_target
+urls = ["https://www.postgresql.org/", "https://www.postgresql.org/docs/", "http://127.0.0.1/"]
+calls = []
+db = connection.connection
+def audit(event, args):
+    if event == "socket.getaddrinfo" and args[0] == "www.postgresql.org":
+        calls.append(db.in_transaction)
+sys.addaudithook(audit)
+for permission in ("public", "private"):
+    crawl = Crawl.objects.create(urls="\\n".join(urls), config={"PERMISSIONS": permission, "ONLY_NEW": False})
+    snapshots = crawl.create_discovered_snapshots(None, [{"url": url} for url in urls], depth=0)
+    assert [s.permissions for s in snapshots] == [permission, permission, "private"]
+    assert calls == [False], calls
+assert is_public_target(urls[0])
+assert calls == [False, False], calls
+
+# Direct ORM imports and bulk permission changes also bypass individual saves.
+# Each operation must resolve afresh, but only once per public host.
+for permission in ("public", "private"):
+    calls.clear()
+    crawl = Crawl.objects.create(urls="\\n".join(urls), config={"PERMISSIONS": permission})
+    start = 1800000000 if permission == "public" else 1810000000
+    rows = Snapshot.objects.bulk_create([Snapshot(crawl=crawl, url=url, timestamp=str(start + i)) for i, url in enumerate(urls)])
+    assert calls == ([False] if permission == "public" else []), calls
+    assert list(crawl.snapshot_set.order_by("id").values_list("permissions", flat=True)) == [permission, permission, "private"]
+    calls.clear()
+    for row in rows:
+        row.config = {"PERMISSIONS": "public"}
+    Snapshot.objects.bulk_update(rows, ["config"])
+    assert list(crawl.snapshot_set.order_by("id").values_list("permissions", flat=True)) == ["public", "public", "private"]
+    assert calls == [False], calls
+"""
+    result = run_archivebox_cmd(["manage", "shell", "-c", script], cwd=initialized_archive, env=cli_env())
+    assert result.returncode == 0, result.stderr
+
+
 def test_idle_runner_does_not_import_capture_services(initialized_archive):
     import subprocess
     import sys
@@ -130,7 +210,9 @@ def test_schedule_poll_reuses_latest_run_timestamp_for_one_pass():
 
 
 def test_hook_abort_checks_reuse_crawl_watcher(cached_abxpkg_lib_dir):
-    from asgiref.sync import async_to_sync, sync_to_async
+    from contextvars import ContextVar
+
+    from asgiref.sync import async_to_sync
     from abx_dl.events import ProcessStartedEvent
     from archivebox.base_models.models import get_or_create_system_user_pk
     from archivebox.crawls.models import Crawl
@@ -143,29 +225,47 @@ def test_hook_abort_checks_reuse_crawl_watcher(cached_abxpkg_lib_dir):
     )
     runner = CrawlRunner(crawl, show_progress=False)
     checked = []
+    polling = ContextVar("polling", default=False)
+    poll_queries = []
+
+    def record_poll(execute, sql, params, many, context):
+        # ProcessStarted handlers share Django's thread. asgiref propagates
+        # the caller's context, so concurrent process writes stay out of the
+        # poll count even when they run between two checks.
+        if polling.get():
+            poll_queries.append(sql)
+        return execute(sql, params, many, context)
+
+    async def poll(times):
+        token = polling.set(True)
+        try:
+            for _ in range(times):
+                assert not await runner.hook_abort_requested()
+        finally:
+            polling.reset(token)
 
     async def check_started_hook(event: ProcessStartedEvent):
         if event.plugin_name != "hashes":
             return
-        # Stress the same callback that every active hook polls. The watcher
-        # already owns the database read; adding hooks must not multiply it.
-        before = await sync_to_async(lambda: len(connection.queries), thread_sensitive=True)()
-        for _ in range(100):
-            assert not await runner.hook_abort_requested()
-        after = await sync_to_async(lambda: len(connection.queries), thread_sensitive=True)()
-        assert after == before
+        # The watcher already owns the database read. Adding active hooks
+        # must never multiply it.
+        await poll(100)
         checked.append(event.pid)
 
     # Installation has no watcher yet, so it must read each committed change.
-    assert not async_to_sync(runner.hook_abort_requested)()
+    with connection.execute_wrapper(record_poll):
+        async_to_sync(poll)(1)
+    assert poll_queries
+    poll_queries.clear()
     Crawl.objects.filter(pk=crawl.pk).update(status=Crawl.StatusChoices.SEALED)
     assert async_to_sync(runner.hook_abort_requested)()
     Crawl.objects.filter(pk=crawl.pk).update(status=Crawl.StatusChoices.QUEUED)
     assert not async_to_sync(runner.hook_abort_requested)()
     runner.bus.on(ProcessStartedEvent, check_started_hook)
-    with CaptureQueriesContext(connection):
+    with connection.execute_wrapper(record_poll):
         async_to_sync(runner.run)()
     assert checked
+    assert not poll_queries
     crawl.refresh_from_db()
     assert crawl.status == Crawl.StatusChoices.SEALED
     snapshot = crawl.snapshot_set.get()

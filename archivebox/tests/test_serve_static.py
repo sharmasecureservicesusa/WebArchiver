@@ -4,7 +4,7 @@ import pytest
 from django.test import RequestFactory
 
 from archivebox.misc.serve_static import serve_static_with_byterange_support
-from archivebox.tests.conftest import localhost_session
+from archivebox.tests.conftest import captured_page, localhost_session
 
 
 @pytest.mark.django_db
@@ -304,17 +304,17 @@ def test_dynamic_resource_alias_renders_in_full_replay(snapshot, live_server, br
                 wait_until="domcontentloaded",
             )
             full = page.frame_locator("#main-frame").frame_locator("#document")
+            chapter = full.locator("#content")
             full.get_by_text("Captured chapter loaded from the archive", exact=True).wait_for()
             # Cards intentionally disable scripts; the saved static preview
             # remains readable without granting scripts access to the UI.
             card = page.locator('iframe[title="wget card"]').first.content_frame.frame_locator("iframe")
             card.get_by_text("Saved article preview", exact=True).wait_for()
             assert card.locator("#content").inner_text() == "Saved article preview"
-            content_frame = next(
-                frame
-                for frame in page.frames
-                if frame.locator("#content").count() and frame.locator("#content").inner_text().startswith("Captured chapter")
-            )
+            # Avoid querying unrelated preview frames that haven't navigated yet.
+            assert chapter.inner_text().startswith("Captured chapter")
+            content_frame = chapter.element_handle().owner_frame()
+            assert content_frame is not None
             resource_url = f"{urlsplit(content_frame.url).scheme}://{urlsplit(content_frame.url).netloc}/assets/chunk.js"
             with localhost_session() as http:
                 resource = http.get(resource_url, timeout=10)
@@ -838,7 +838,7 @@ def test_directory_preview_requests_content_fit_without_changing_saved_html(tmp_
     from archivebox.config.common import get_config
 
     factory = RequestFactory()
-    source = Path(__file__).parent / "fixtures" / "consolelog_preview.html"
+    source = captured_page()
     (tmp_path / "singlefile.html").write_bytes(source.read_bytes())
 
     directory = serve_static_with_byterange_support(
@@ -866,7 +866,7 @@ def test_directory_preview_requests_content_fit_without_changing_saved_html(tmp_
 
 
 def test_raw_html_preview_shows_escaped_source_in_text_viewer(tmp_path: Path):
-    source = Path(__file__).parent / "fixtures" / "consolelog_preview.html"
+    source = captured_page()
     (tmp_path / source.name).write_bytes(source.read_bytes())
     request = RequestFactory().get(f"/{source.name}?preview=1&raw=1")
 
@@ -930,6 +930,24 @@ def test_raw_text_file_preserves_markdown_bytes(tmp_path: Path, byte_range: str 
     assert response.status_code == (206 if byte_range else 200)
     assert response["Content-Type"] == "text/plain; charset=utf-8"
     assert b"".join(response.streaming_content) == (content[2:26] if byte_range else content)
+
+
+def test_explicit_raw_download_streams_original_file_as_attachment(tmp_path: Path):
+    import wave
+
+    path = tmp_path / "Track 01.wav"
+    with wave.open(str(path), "wb") as audio:
+        audio.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
+        audio.writeframes(bytes(88200))
+    for query in ("raw=1", "raw=1&download=1"):
+        request = RequestFactory().get(f"/Track%2001.wav?{query}")
+        response = serve_static_with_byterange_support(request, path.name, document_root=tmp_path)
+        assert response.status_code == 200
+        if "download" in request.GET:
+            assert response.get("Content-Disposition") == 'attachment; filename="Track 01.wav"'
+        else:
+            assert not response.get("Content-Disposition", "").startswith("attachment")
+        assert b"".join(response.streaming_content) == path.read_bytes()
 
 
 def test_markdown_file_renders_short_document_and_keeps_raw_source(tmp_path: Path):
@@ -1470,7 +1488,7 @@ def test_document_mode_keeps_replay_policy(snapshot, client, mode):
     folder = snapshot.output_dir / "staticfile"
     folder.mkdir(parents=True)
     for filename in ("content.html", "content.md"):
-        original = (Path(__file__).parent / "fixtures/consolelog_preview.html").read_bytes()
+        original = captured_page().read_bytes()
         (folder / filename).write_bytes(original)
         url = urlsplit(build_snapshot_url(str(snapshot.id), f"staticfile/{filename}"))
         for view in ("source", "preview"):

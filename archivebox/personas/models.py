@@ -12,7 +12,7 @@ __package__ = "archivebox.personas"
 
 import shutil
 import os
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from collections.abc import Mapping
@@ -314,7 +314,11 @@ class Persona(ModelWithConfig):
                     config[key] = config["COOKIES_FILE"]
         return config
 
-    def prepare_runtime_for_crawl(self, crawl, chrome_binary: str = "", *, use_template: bool = True) -> dict[str, str]:
+    def prepare_runtime_for_crawl(self, crawl, chrome_binary: str = "", *, use_template: bool = True, start_profile=None) -> dict[str, str]:
+        from archivebox.storage.inputs import prepare_persona, stage_persona
+        from archivebox.storage.personas import sync_extensions
+
+        sync_extensions(os.environ)
         if use_template:
             self.ensure_dirs()
 
@@ -330,24 +334,35 @@ class Persona(ModelWithConfig):
 
         # Anonymous captures use the same runtime lifecycle without accessing
         # any saved persona, including its lock or authentication files.
-        with self.lock_runtime_for_crawl() if use_template else nullcontext():
+        with ExitStack() as lock:
+            if use_template:
+                lock.enter_context(self.lock_runtime_for_crawl())
+            template = prepare_persona(self) if use_template else None
             runtime_root.parent.mkdir(parents=True, exist_ok=True)
             if runtime_root.exists():
                 shutil.rmtree(runtime_root, ignore_errors=True)
             from archivebox.personas.importers import run_browser_profile
 
-            run_browser_profile(
-                action="prepare",
-                persona_dir=str(runtime_root),
-                source_dir=str(template_dir) if template_dir is not None else None,
-                name=self.name,
-                browser_binary=chrome_binary,
-            )
+            # Independent downloads need the pinned exports immediately.
+            # Keep the same template locked until the profile copy finishes.
+            runtime_root.mkdir()
+            if template is not None:
+                stage_persona(template, runtime_root)
 
-            if use_template:
-                from archivebox.storage.inputs import stage_persona
+            def copy_profile(held):
+                with held:
+                    run_browser_profile(
+                        action="prepare",
+                        persona_dir=str(runtime_root),
+                        source_dir=str(template_dir) if template_dir is not None else None,
+                        name=self.name,
+                        browser_binary=chrome_binary,
+                    )
 
-                stage_persona(self, runtime_root)
+            if start_profile:
+                start_profile(copy_profile, lock.pop_all())
+            else:
+                copy_profile(lock.pop_all())
         # Hooks derive Chrome profile paths from the runtime persona root.
         # Use the same optional auth discovery as the template persona.
         return self.runtime_config(runtime_root)
@@ -393,12 +408,13 @@ class Persona(ModelWithConfig):
             browser_binary=chrome_binary,
         )
 
-        if crawl_runtime_root is not None:
+        if template_dir is not None and template_dir.parent.is_dir():
+            from archivebox.storage.personas import copy_extras
+
+            copy_extras(template_dir.parent, runtime_root)
             for filename in ("cookies.txt", "auth.json"):
-                source = crawl_runtime_root / filename
-                if not source.is_file():
-                    source = self.path / filename
-                if source.is_file():
+                source = template_dir.parent / filename
+                if source.is_file() and not source.is_symlink():
                     shutil.copy2(source, runtime_root / filename)
         return self.runtime_config(runtime_root)
 

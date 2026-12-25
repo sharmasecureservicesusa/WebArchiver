@@ -1,12 +1,30 @@
 # Quickstart
 
+<table role="presentation" class="app-banner"><tr><td>
+
+<img src="https://archivebox.io/assets/icon.png" height="24" alt="" align="absmiddle"/>&nbsp; This guide covers the **self-hosted ArchiveBox server**.
+
+</td></tr><tr><td>
+
+See the [Quickstart](https://archivebox.io/#install) for setup options or get an ArchiveBox app.
+
+[<img src="https://app.archivebox.io/docs/icons/apple.svg" height="18" alt="" align="absmiddle"/>&nbsp;macOS](https://app.archivebox.io/)
+[<img src="https://app.archivebox.io/docs/icons/apple.svg" height="18" alt="" align="absmiddle"/>&nbsp;iOS](https://app.archivebox.io/)
+[<img src="https://app.archivebox.io/docs/icons/android.svg" height="18" alt="" align="absmiddle"/>&nbsp;Android](https://android.archivebox.io/)
+[<img src="https://app.archivebox.io/docs/icons/windows.svg" height="18" alt="" align="absmiddle"/>&nbsp;Windows](https://windows.archivebox.io/)
+[<img src="https://app.archivebox.io/docs/icons/linux.svg" height="18" alt="" align="absmiddle"/>&nbsp;Linux](https://electron.archivebox.io/)
+[<img src="https://archivebox.io/assets/install/browser-extension.png" height="18" alt="" align="absmiddle"/>&nbsp;Browser&nbsp;extension](https://extension.archivebox.io/)
+[<img src="https://app.archivebox.io/docs/icons/docker.svg" height="18" alt="" align="absmiddle"/>&nbsp;Docker](https://archivebox.io/#install-compose)
+
+</td></tr></table>
+
 <div align="center">
 <img src="https://imgur.zervice.io/ZbHpEf8.jpg" width="30%"/>
 </div>
 
 ▶️ *It only takes about 5 minutes to get up and running with ArchiveBox.*
 
-ArchiveBox [officially supports](https://github.com/ArchiveBox/ArchiveBox/wiki/Install#supported-systems) **macOS** and **Ubuntu** on `amd64` or `arm64`, plus **Docker** on Linux and macOS. Other operating systems are not tested for this release.
+ArchiveBox [officially supports](https://github.com/ArchiveBox/ArchiveBox/wiki/Install#supported-systems) **macOS** and **Ubuntu** on `amd64` or `arm64`, [**Windows x64**](https://windows.archivebox.io/#get-started) via `ArchiveBox.exe`, and **Docker** on Linux and macOS.
 
 For more detailed Docker and Docker Compose-specific instructions, see the [Docker](https://github.com/ArchiveBox/ArchiveBox/wiki/Docker) page.
 

@@ -119,11 +119,8 @@ class CrawlSchedule(ModelWithUUID, ModelWithNotes):
         return str((self.config or {}).get("SCHEDULE_KIND") or "crawl")
 
     def dispatch_if_due(self, now) -> None:
-        from archivebox.misc.db import sqlite_immediate_transaction_mode, uses_crawl_claims
+        from archivebox.misc.db import sqlite_immediate_transaction_mode
 
-        if not uses_crawl_claims():
-            self.dispatch(queued_at=now)
-            return
         # Two nodes may have read the same annotated last_run_at. Recheck
         # under a short row lock and commit the new run before releasing it.
         with sqlite_immediate_transaction_mode("default"), transaction.atomic():
@@ -279,6 +276,23 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
             for snapshot in self.snapshot_set.exclude(status__in=Snapshot.FINAL_STATES).order_by("pk").paged_iterator():
                 snapshot.pause()
         return paused
+
+    def start_now(self) -> bool:
+        """Give a queued crawl the same priority as a new submission."""
+        from archivebox.core.models import Snapshot
+
+        # The runner compares parent deadlines for unparsed submissions and
+        # child deadlines for parsed ones. Promote just one pending child so
+        # even a large import needs only two writes. Leave claims to the runner.
+        queued = self.snapshot_set.filter(status=Snapshot.StatusChoices.QUEUED)
+        pending = queued.order_by("depth", "created_at", "pk").values("pk", "retry_at").first()
+        now = timezone.now()
+        with transaction.atomic():
+            if not self.safe_update({"retry_at": now}, extra_filter={"status": self.StatusChoices.QUEUED, "retry_at": self.retry_at}):
+                return False
+            if pending:
+                queued.filter(**pending).update(retry_at=now, modified_at=now)
+        return True
 
     def resume(self, *, when=None, save: bool = True) -> bool:
         if not save:
@@ -436,6 +450,11 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
                 kwargs["update_fields"] = tuple(dict.fromkeys([*update_fields, "config"]))
 
         super().save(*args, **kwargs)
+        if is_new and self.status == self.StatusChoices.QUEUED:
+            from archivebox.misc.db import notify_db_change
+
+            # The row is durable work. A missed wakeup must not fail Add.
+            transaction.on_commit(lambda: notify_db_change("archivebox_crawl_queued"), robust=True)
         old_permissions = getattr(old_crawl, "permissions", None)
         if old_crawl is not None and old_permissions != self.permissions:
             transaction.on_commit(lambda: self.update_child_snapshot_permissions(old_permissions, self.permissions))
@@ -447,7 +466,7 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
         now = timezone.now()
         batch = []
         updated = 0
-        queryset = self.snapshot_set.filter(Q(permissions=old_permissions) | Q(permissions__isnull=True)).only("id", "config")
+        queryset = self.snapshot_set.filter(Q(permissions=old_permissions) | Q(permissions__isnull=True)).only("id", "config", "url")
         for snapshot in queryset.order_by("pk").paged_iterator(chunk_size=500):
             config = dict(snapshot.config or {})
             config["PERMISSIONS"] = normalized_new_permissions
@@ -570,19 +589,22 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
         )
         return crawl
 
-    @property
-    def output_dir_candidates(self) -> tuple[Path, Path]:
-        """Current and legacy hyphenated output dirs, computed without touching storage."""
+    @classmethod
+    def output_dir_for(cls, crawl_id: uuid.UUID | str, created_at: datetime, username: str, urls: str) -> Path:
+        """Compute the crawl directory from a model or a progress query's projected fields."""
         from archivebox.config import CONSTANTS
         from archivebox.core.models import Snapshot
 
-        date_str = self.created_at.strftime("%Y%m%d")
-        first_url = next((url for _raw_line, url in self._iter_url_lines() if url), "")
+        date_str = created_at.strftime("%Y%m%d")
+        first_url = next((url for _raw_line, url in cls.iter_url_lines(urls) if url), "")
         domain = Snapshot.extract_domain_from_url(first_url) if first_url else "unknown"
 
-        output_dir = (
-            CONSTANTS.USERS_DIR / self.created_by.username / CONSTANTS.CRAWLS_DIR_NAME / date_str / domain / compact_uuid(self.id).hex
-        )
+        return CONSTANTS.USERS_DIR / username / CONSTANTS.CRAWLS_DIR_NAME / date_str / domain / str(compact_uuid(crawl_id))
+
+    @property
+    def output_dir_candidates(self) -> tuple[Path, Path]:
+        """Current and legacy hyphenated output dirs, computed without touching storage."""
+        output_dir = self.output_dir_for(self.id, self.created_at, self.created_by.username, self.urls)
         return output_dir, output_dir.with_name(str(uuid.UUID(str(self.id))))
 
     @property
@@ -677,6 +699,11 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
         if not normalized_pattern:
             return False
 
+        if normalized_pattern.startswith("preset:"):
+            from archivebox.config.url_presets import matches_url_preset
+
+            return matches_url_preset(url, normalized_pattern.removeprefix("preset:"))
+
         if re.fullmatch(r"[\w.*:-]+", normalized_pattern):
             wildcard_only_subdomains = normalized_pattern.startswith("*.")
             normalized_domain = cls.normalize_domain(
@@ -718,26 +745,43 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
         return self.split_filter_patterns(config.get("URL_ALLOWLIST", ""))
 
     def get_url_denylist(self, *, use_effective_config: bool = False, snapshot=None) -> list[str]:
-        if use_effective_config:
-            config = self.get_current_config(refresh=True)
-        else:
-            config = self.get_current_config()
+        config = self.get_current_config(refresh=use_effective_config)
         if snapshot is not None and snapshot.config:
             config.update(snapshot.config)
+        if use_effective_config:
+            return self.effective_url_denylist(config)
         return self.split_filter_patterns(config.get("URL_DENYLIST", ""))
 
-    def url_passes_filters(self, url: str, *, snapshot=None, use_effective_config: bool = True) -> bool:
-        denylist = self.get_url_denylist(use_effective_config=use_effective_config, snapshot=snapshot)
-        allowlist = self.get_url_allowlist(use_effective_config=use_effective_config, snapshot=snapshot)
-        return self.url_passes_compiled_filters(url, allowlist=allowlist, denylist=denylist)
+    @classmethod
+    def effective_url_denylist(cls, config, *, depth: int = 0) -> list[str]:
+        from archivebox.config.schema import ArchivingConfig
 
-    def url_passes_compiled_filters(self, url: str, *, allowlist: list[str], denylist: list[str]) -> bool:
+        # Keep inherited exclusions separate from the editable crawl list.
+        # Older crawls predate the frozen key. An explicit empty value clears it.
+        defaults = config.get("DEFAULT_URL_DENYLIST", ArchivingConfig.model_fields["DEFAULT_URL_DENYLIST"].default)
+        patterns = cls.split_filter_patterns(defaults) + cls.split_filter_patterns(config.get("URL_DENYLIST", ""))
+        # A link excluded during discovery can still be an explicit seed.
+        if depth > 0:
+            discovered = config.get("DISCOVERED_URL_DENYLIST", ArchivingConfig.model_fields["DISCOVERED_URL_DENYLIST"].default)
+            patterns.extend(cls.split_filter_patterns(discovered))
+        return patterns
+
+    def url_passes_filters(self, url: str, *, depth: int = 0, snapshot=None, use_effective_config: bool = True) -> bool:
+        config = self.get_current_config(refresh=use_effective_config)
+        if snapshot is not None and snapshot.config:
+            config.update(snapshot.config)
+        allowlist = self.split_filter_patterns(config.get("URL_ALLOWLIST", ""))
+        denylist = self.effective_url_denylist(config, depth=depth)
+        return self.url_passes_compiled_filters(url, depth=depth, allowlist=allowlist, denylist=denylist)
+
+    @classmethod
+    def url_passes_compiled_filters(cls, url: str, *, depth: int = 0, allowlist: list[str], denylist: list[str]) -> bool:
         for pattern in denylist:
-            if self._pattern_matches_url(url, pattern):
+            if cls._pattern_matches_url(url, pattern):
                 return False
 
         if allowlist:
-            return any(self._pattern_matches_url(url, pattern) for pattern in allowlist)
+            return any(cls._pattern_matches_url(url, pattern) for pattern in allowlist)
 
         return True
 
@@ -1022,6 +1066,7 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
         first_snapshot_at: datetime | None = None,
         total_output_size: int | None = None,
         verify_output_size: bool = False,
+        check_url_limit: bool = True,
     ) -> str:
         from abx_dl.limits import parse_filesize_to_bytes
 
@@ -1052,6 +1097,11 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
             if total_output_size >= max_size and (not verify_output_size or self._crawl_output_size_from_results() >= max_size):
                 return "crawl_max_size"
 
+        # URL capacity controls adding new snapshots, never capturing those
+        # already admitted. Recounting all URLs at both ends of each capture
+        # makes a full import transfer its entire queue twice per URL.
+        if not check_url_limit:
+            return ""
         max_urls = int(self._config_value(config, "CRAWL_MAX_URLS", 0) or 0)
         if num_snapshots is None:
             num_snapshots = self.snapshot_set.count()
@@ -1119,10 +1169,9 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
             url = validate_url(url)
         except ValueError:
             return False
-        if not self.url_passes_filters(url):
-            return False
-
         depth = entry.get("depth", 1)
+        if not self.url_passes_filters(url, depth=depth):
+            return False
 
         # Skip if depth exceeds max_depth
         if depth > self.max_depth:
@@ -1197,7 +1246,7 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
             if Snapshot.is_archivebox_internal_url(url, config=server_config):
                 print(f"[yellow][!] Skipping internal ArchiveBox snapshot URL: {url}[/yellow]")
                 continue
-            if not self.url_passes_filters(url, use_effective_config=False):
+            if not self.url_passes_filters(url, depth=depth, use_effective_config=False):
                 continue
             # Recurring discovery needs a fresh seed to find new links. ONLY_NEW
             # still deduplicates discovered children and ordinary adds.
@@ -1322,7 +1371,7 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
         if parent_snapshot is not None and parent_snapshot.config:
             config.update(parent_snapshot.config)
         allowlist = self.split_filter_patterns(config.get("URL_ALLOWLIST", ""))
-        denylist = self.split_filter_patterns(config.get("URL_DENYLIST", ""))
+        denylist = self.effective_url_denylist(config, depth=depth)
         tag_pattern = self._config_value(config, "TAG_SEPARATOR_PATTERN", r"[,]")
 
         def metadata_score(record: Mapping[str, Any]) -> int:
@@ -1338,6 +1387,7 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
         # HTML parsers emit hrefs as written (/über) while Chrome reports them
         # encoded (/%C3%BCber); key by URI so both dedupe to the first spelling.
         url_for_uri: dict[str, str] = {}
+        resource_urls: set[str] = set()
         for record in records:
             url = str(record.get("url") or "").strip()
             if not url:
@@ -1350,8 +1400,16 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
             if Snapshot.is_archivebox_internal_url(url, config=server_config):
                 print(f"[yellow][!] Skipping internal ArchiveBox discovered snapshot URL: {url}[/yellow]")
                 continue
-            if self.url_passes_compiled_filters(url, allowlist=allowlist, denylist=denylist):
+            if self.url_passes_compiled_filters(url, depth=depth, allowlist=allowlist, denylist=denylist):
                 url = url_for_uri.setdefault(iri_to_uri(url), url)
+                # A src can lack an extension. Another parser may see the same URL
+                # as plain text, so honor the resource type regardless of read order.
+                if depth and record.get("resourceType") in ("image", "script", "stylesheet", "font"):
+                    resource_urls.add(url)
+                    deduped_records.pop(url, None)
+                    continue
+                if url in resource_urls:
+                    continue
                 existing_record = deduped_records.get(url)
                 score = metadata_score(record)
                 if existing_record is not None:
@@ -1451,17 +1509,49 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
         for snapshot in snapshots:
             snapshot.set_delete_at_from_config(self._config_value(config, "DELETE_AFTER", "0"))
 
+        from archivebox.api.webhook_events import hook_subscriptions, snapshot_tag_rules
+        from archivebox.api.webhook_membership import track_membership
+
+        # These seeds already passed URL validation above. Keep individual
+        # saves when a subscriber needs the insert or relationship signals.
         created_snapshots = []
-        for snapshot in snapshots:
-            try:
-                # Snapshot.save() owns URL validation and initial tag inheritance. Do not use bulk_create() here; it bypasses save().
-                snapshot.save()
-            except IntegrityError:
-                continue
-            except ValidationError as err:
-                print(f"[yellow][!] Skipping blocked discovered snapshot URL: {snapshot.url} ({err})[/yellow]")
-                continue
-            created_snapshots.append(snapshot)
+        if depth == 0 and len(snapshots) > 1 and not hook_subscriptions(Snapshot).filter(signal__in=("CREATE", "M2M_ADD")).exists():
+            from archivebox.core.models import Folder
+            from archivebox.core.permissions import PERMISSIONS_PRIVATE
+            from archivebox.misc.db import sqlite_immediate_transaction_mode
+            from archivebox.misc.util import resolve_public_targets
+
+            ids = [s.pk for s in snapshots]
+            # Keep DNS out of the writer transaction. bulk_create still reads
+            # current permissions and checks each URL at insertion time.
+            targets = () if config.get("PERMISSIONS") == PERMISSIONS_PRIVATE else urls
+            with resolve_public_targets(targets), sqlite_immediate_transaction_mode("default"), transaction.atomic(), track_membership(ids):
+                folder_id = Folder.destination(type(self).objects.values_list("folder_id", flat=True).get(pk=self.pk))
+                for snapshot in snapshots:
+                    snapshot.folder_id = folder_id
+                # The queryset inherits stored permissions and checks every
+                # target. Read back only our inserts, in submission order.
+                Snapshot.objects.bulk_create(snapshots, ignore_conflicts=True)
+                inserted = Snapshot.objects.in_bulk(ids)
+                created_snapshots = [inserted[pk] for pk in ids if pk in inserted]
+                # Like Snapshot.save(), serialize default edits with the
+                # insert so a later edit cannot resurrect a removed tag.
+                tag_ids = {Tag.get_or_create_by_name(name)[0].pk for name in self.current_tag_names(for_update=True)}
+                if tag_ids and snapshot_tag_rules("TAGGED", tag_ids).exists():
+                    for snapshot in created_snapshots:
+                        snapshot.add_tag_ids(tag_ids)
+                elif tag_ids:
+                    SnapshotTag.objects.bulk_create([SnapshotTag(snapshot=s, tag_id=t) for s in created_snapshots for t in tag_ids])
+        else:
+            for snapshot in snapshots:
+                try:
+                    snapshot.save()
+                except IntegrityError:
+                    continue
+                except ValidationError as err:
+                    print(f"[yellow][!] Skipping blocked discovered snapshot URL: {snapshot.url} ({err})[/yellow]")
+                    continue
+                created_snapshots.append(snapshot)
         if not created_snapshots:
             return []
 
@@ -1478,9 +1568,6 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
 
         tag_names = {tag for tags in tag_names_by_url.values() for tag in tags}
         if tag_names:
-            from archivebox.api.webhook_events import snapshot_tag_rules
-            from archivebox.api.webhook_membership import track_membership
-
             tags_by_name = {tag.name: tag for tag in Tag.objects.filter(name__in=tag_names)}
             missing_tags = [Tag(name=name) for name in sorted(tag_names - tags_by_name.keys())]
             if missing_tags:
@@ -1510,22 +1597,7 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
         """Check if crawl is finished (all snapshots sealed or no snapshots exist)."""
         from archivebox.core.models import Snapshot
 
-        # Check if any snapshots exist for this crawl
-        snapshots = Snapshot.objects.filter(crawl=self)
-
-        # If no snapshots exist, allow finishing (e.g., system crawls that only run setup hooks)
-        if not snapshots.exists():
-            return True
-
-        # A seal preserves captured content; it does not finish an explicitly
-        # requested plugin run. Match the live completion projector so startup
-        # queue retirement cannot hide that still-pending maintenance.
-        if snapshots.filter(
-            Q(status__in=Snapshot.OPEN_STATES) | Q(status=Snapshot.StatusChoices.SEALED, config__RETRY_PLUGINS__0__isnull=False),
-        ).exists():
-            return False
-
-        return True
+        return not self.snapshot_set.filter(status__in=Snapshot.OPEN_STATES).exists()
 
     def can_start(self) -> bool:
         return bool(self.urls and self.get_urls_list())
@@ -1534,11 +1606,7 @@ class Crawl(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWith
         from archivebox.core.models import Snapshot
 
         snapshots = self.snapshot_set.all()
-        return (
-            snapshots.exists()
-            and not snapshots.exclude(status=Snapshot.StatusChoices.SEALED).exists()
-            and not snapshots.filter(config__RETRY_PLUGINS__0__isnull=False).exists()
-        )
+        return snapshots.exists() and not snapshots.exclude(status=Snapshot.StatusChoices.SEALED).exists()
 
     def mark_started(self) -> bool:
         now = timezone.now()

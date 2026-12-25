@@ -9,8 +9,46 @@ from django.db.backends.signals import connection_created
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
-from archivebox.core.models import Snapshot
+from archivebox.core.models import ArchiveResult, Snapshot
 from archivebox.progressmonitor.collection import crawl_summary
+
+
+@pytest.mark.django_db(transaction=True)
+def test_failed_load_count_ignores_plugin_misses_and_cancelled_snapshots(crawl):
+    now = timezone.now()
+    for index, (status, downloaded, outcomes) in enumerate(
+        [
+            ("sealed", now, ["failed", "noresults", "succeeded"]),
+            ("sealed", now, ["failed", "noresults", "skipped", "succeeded"]),
+            ("sealed", now, ["failed", "failed", "succeeded"]),
+            ("sealed", now, ["succeeded", "failed", "noresults"]),
+            ("sealed", None, ["failed"]),
+            ("started", None, ["noresults"]),
+            ("sealed", now, ["failed", "succeeded", "succeeded"]),
+            ("sealed", now, ["failed", "failed", "failed"]),
+            ("sealed", now, ["succeeded", "noresults", "noresults"]),
+        ],
+    ):
+        snapshot = Snapshot.objects.create(
+            url=f"https://www.postgresql.org/docs/{index}/",
+            timestamp=str(1900510000 + index),
+            crawl=crawl,
+            status=status,
+            downloaded_at=downloaded,
+        )
+        # A failed navigation counts once even if other hooks saved outputs.
+        # Missing optional outputs and failures of other Chrome hooks do not.
+        plugins = ["chrome", "chrome" if index in (2, 3) else "dom", "screenshot", "pdf"]
+        for i, outcome in enumerate(outcomes):
+            hook = "on_Snapshot__30_chrome_navigate" if index >= 4 and i == 0 else f"on_Snapshot__{i}_{plugins[i]}"
+            ArchiveResult.objects.create(snapshot=snapshot, plugin=plugins[i], hook_name=hook, status=outcome)
+    cache.clear()
+    assert crawl_summary(crawl.pk) is None
+    for thread in threads():
+        if thread.name == "crawl-summary":
+            thread.join(timeout=10)
+    assert crawl_summary(crawl.pk)["failed"] == 2
+    cache.clear()
 
 
 @pytest.mark.django_db(transaction=True)

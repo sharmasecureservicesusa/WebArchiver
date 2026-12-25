@@ -17,6 +17,7 @@ from ninja.errors import HttpError
 from archivebox.core.models import Folder, Snapshot
 from archivebox.config.common import get_config
 from archivebox.crawls.models import Crawl
+from archivebox.misc.db import sqlite_immediate_transaction_mode
 from archivebox.misc.serve_static import RangedFileReader, _is_asgi_request, _stream_ranged_file_async
 from archivebox.misc.util import filter_queryset_by_uuid_substring, validate_url
 
@@ -122,6 +123,8 @@ def get_crawls(request: HttpRequest):
 
 @router.post("/crawls", response=CrawlSchema, url_name="create_crawl")
 def create_crawl(request: HttpRequest, data: CrawlCreateSchema):
+    from archivebox.cli.archivebox_add import http_add_label
+
     try:
         urls = [validate_url(url) for url in data.urls if url and url.strip()]
     except ValueError as err:
@@ -145,7 +148,7 @@ def create_crawl(request: HttpRequest, data: CrawlCreateSchema):
         max_depth=data.max_depth,
         tags_str=",".join(tags),
         folder_id=data.folder_id,
-        label=data.label,
+        label=data.label or http_add_label(request.headers.get("Origin", ""), "API"),
         notes=data.notes,
         config=config,
         status=Crawl.StatusChoices.QUEUED,
@@ -241,6 +244,10 @@ def patch_crawl(request: HttpRequest, crawl_id: str, data: CrawlUpdateSchema):
 
     action = payload.pop("action", None)
     if action:
+        if action == "start":
+            if not crawl.start_now():
+                raise HttpError(409, "Crawl is no longer queued")
+            return crawl
         if action == "pause":
             crawl.pause()
             return crawl
@@ -289,7 +296,9 @@ def patch_crawl(request: HttpRequest, crawl_id: str, data: CrawlUpdateSchema):
 def delete_crawl(request: HttpRequest, crawl_id: str):
     crawl = get_crawl_by_ref(crawl_id)
     crawl_id_str = str(crawl.id)
-    with transaction.atomic():
+    # request_delete reads folder membership before its UPDATE. Reserve the
+    # SQLite writer first so a concurrent runner can't invalidate that read.
+    with sqlite_immediate_transaction_mode("default"), transaction.atomic():
         # The runner must stop these output writers before normal cancellation
         # cleanup, or DELETE waits for their graceful shutdown under the crawl lock.
         crawl.snapshot_set.filter(status=Snapshot.StatusChoices.STARTED).request_delete()

@@ -8,7 +8,7 @@ from django.test.utils import CaptureQueriesContext
 
 from archivebox.core.models import Snapshot, SnapshotTag, Tag
 from archivebox.crawls.models import Crawl
-from archivebox.tests.conftest import ADMIN_TEST_HOST
+from archivebox.tests.conftest import ADMIN_TEST_HOST, set_machine_config
 
 
 @pytest.mark.django_db
@@ -274,7 +274,13 @@ def test_domains_page_paginates_grouped_snapshots(admin_client, admin_user):
         assert table.status_code == 200
         return table.context
 
-    first = fetch()
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    with CaptureQueriesContext(connection) as queries:
+        first = fetch()
+    assert not any(q["sql"].startswith("SELECT COUNT(") and 'FROM "core_snapshot"' in q["sql"] for q in queries)
+    assert all(row["snapshot_count"] == 1 for row in first["domains"])
     assert [row["domain"] for row in first["domains"]] == [f"site{i:03}.com" for i in range(50)]
     assert first["domain_total"] is None
     assert first["domain_next_url"]
@@ -292,6 +298,9 @@ def test_domains_page_bounds_capture_metadata_and_defers_global_totals(admin_cli
     from django.db import connection
     from django.test.utils import CaptureQueriesContext
 
+    # Measure a configured library. The first-run wizard separately checks
+    # for any snapshots to suggest the default persona's permissions.
+    set_machine_config(BASE_URL="http://archivebox.localhost:5797")
     crawl = Crawl.objects.create(created_by=admin_user, urls="https://example.com/")
     Snapshot.objects.bulk_create(
         [Snapshot(crawl=crawl, url=f"https://example.com/post/{i}", timestamp=str(1917800000 + i)) for i in range(300)],

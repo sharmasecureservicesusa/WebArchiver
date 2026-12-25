@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# ci-workers: 1
+# A single all-plugin replay already runs multiple browsers and extractors.
+# Keep the WACZ captures off the other full capture's CPU and disk budget.
 """Browser-level security mode tests using the existing Node/Puppeteer runtime."""
 
 from __future__ import annotations
@@ -9,9 +12,6 @@ import time
 import subprocess
 import textwrap
 from pathlib import Path
-from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
 from urllib.parse import urlencode, urlsplit
 
 import pytest
@@ -20,6 +20,8 @@ import yaml
 
 from .conftest import run_python_cwd
 from .conftest import (
+    all_capture_plugins,
+    capture_replay_page,
     cli_env,
     get_free_port,
     run_archivebox_cmd,
@@ -198,7 +200,7 @@ async function main() {
   if (await page.$("#archivebox-setup-wizard [data-config-key=PUBLIC_INDEX], #archivebox-setup-public-index")) {
     throw new Error("Setup exposed the public index setting");
   }
-  await page.waitForSelector('[data-section="providers"][data-status="warning"]');
+  await page.waitForSelector('[data-section="providers"][data-status="optional"] .abx-setup-status[aria-label="Optional"]');
   await page.waitForSelector('[data-section="permissions"] select[data-config-key="PERMISSIONS"]');
   const modes = await page.$$eval('[data-section="ingress"] select option', list => list.map(option => option.value));
   if (JSON.stringify(modes) !== JSON.stringify(["auto", "safe-subdomains-fullreplay", "safe-onedomain-nojsreplay", "unsafe-onedomain-noadmin", "danger-onedomain-fullreplay"])) {
@@ -576,8 +578,8 @@ def _seed_archive(data_dir: Path) -> dict[str, object]:
 
         snapshots = {}
         fixture_specs = (
-            ("attacker", "https://attacker.example/entry", "Attacker Snapshot", "ATTACKER_SECRET"),
-            ("victim", "https://victim.example/private", "Victim Snapshot", "VICTIM_SECRET"),
+            ("attacker", "https://archivebox.io/entry", "Attacker Snapshot", "ATTACKER_SECRET"),
+            ("victim", "https://news.ycombinator.com/private", "Victim Snapshot", "VICTIM_SECRET"),
         )
 
         for slug, url, title, secret in fixture_specs:
@@ -723,7 +725,6 @@ def _run_browser_probe(
     server_env.pop("DATA_DIR", None)
     server_env.update(
         {
-            "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
             "BIND_ADDR": f"127.0.0.1:{port}",
             "BASE_URL": f"http://archivebox.localhost:{port}",
             "ALLOWED_HOSTS": "*",
@@ -822,10 +823,12 @@ def _run_browser_probe(
 
 def _get_archivewebpage_capture(data_dir: Path, url: str) -> dict[str, str]:
     from archivebox.core.models import ArchiveResult, Snapshot
-    from archivebox.tests.test_orm_helpers import use_archivebox_db
+    from archivebox.tests.test_orm_helpers import public_replay_snapshot, use_archivebox_db
 
     with use_archivebox_db(data_dir):
         snapshot = Snapshot.objects.get(url=url)
+        if urlsplit(url).hostname in {"localhost", "127.0.0.1"}:
+            snapshot = public_replay_snapshot(snapshot)
         result = ArchiveResult.objects.get(
             snapshot=snapshot,
             plugin="archivewebpage",
@@ -1124,65 +1127,17 @@ def test_server_security_modes_in_chrome(
 @pytest.mark.timeout(900)
 def test_all_plugin_capture_replay_in_chrome(initialized_archive, browser_runtime, httpserver):
     """Run the Add page's capture selection once and replay the same bytes in every mode."""
-    import re
     from urllib.parse import quote
 
     from playwright.sync_api import expect, sync_playwright
 
-    from archivebox.core.forms import AddLinkForm
     from archivebox.core.models import Snapshot
     from archivebox.core.routes_util import get_snapshot_subdomain
-    from archivebox.tests.test_orm_helpers import use_archivebox_db
+    from archivebox.tests.test_orm_helpers import public_replay_snapshot, use_archivebox_db
 
-    # A click must update text after capture. A saved post-load DOM, screenshot
-    # or active player around an inert document cannot satisfy this check.
-    fixture = (Path(__file__).parent / "fixtures/consolelog_preview.html").read_text()
-    article = "<article>" + "<p>Saved article with a local illustration and quoted metadata.</p>" * 16 + "</article>"
-    fixture = fixture.replace("</head>", '<meta name="description" content="Notes &amp; &quot;draft&quot; &lt;metadata-marker&gt;"></head>')
-    fixture = fixture.replace(
-        "</body>",
-        article + '<img src="figure.svg"><a href="notes.html">Notes</a>'
-        '<button id="caption">Change caption</button><script src="/caption.js"></script></body>',
-    )
-    httpserver.expect_request("/caption.js").respond_with_data(
-        """document.getElementById('caption').onclick = function () { this.textContent = 'Caption changed'; };""",
-        content_type="application/javascript",
-    )
-    httpserver.expect_request("/").respond_with_data(fixture, content_type="text/html")
-    httpserver.expect_request("/notes.html").respond_with_data("<p>Notes", content_type="text/html")
-    httpserver.expect_request("/figure.svg").respond_with_data(
-        '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle r="10"/></svg>',
-        content_type="image/svg+xml",
-    )
-    httpserver.expect_request("/favicon.ico").respond_with_data(status=204)
-    httpserver.expect_request("/robots.txt").respond_with_data("User-agent: *\nAllow: /", content_type="text/plain")
-    # Discovery hooks also ask for optional site icons and platform-specific paths.
-    httpserver.expect_request(re.compile(r"/.*")).respond_with_data(status=404)
-    url = httpserver.url_for("/")
-    plugins = sorted({p.name for _, _, group in AddLinkForm.get_plugin_groups() for p in group if not p.config.hidden})
-    assert {"dom", "singlefile", "readability", "pdf", "screenshot", "archivewebpage", "responses", "wget"} <= set(plugins)
-    env = cli_env(
-        ABXPKG_LIB_DIR=str(browser_runtime["lib_dir"]),
-        CHROME_BINARY=str(browser_runtime["chrome_binary"]),
-        CHROME_HEADLESS="True",
-        CHROME_ISOLATION="snapshot",
-        NODE_PATH=str(browser_runtime["node_path"]),
-        NODE_MODULES_DIR=str(browser_runtime["node_modules_dir"]),
-        CHROMEWEBSTORE_EXTENSIONS_DIR=str(browser_runtime["lib_dir"] / "chromewebstore" / "extensions"),
-        PUBLIC_INDEX="True",
-        PERMISSIONS="public",
-        URL_ALLOWLIST="",
-        TIMEOUT="90",
-    )
-    capture = run_archivebox_cmd(
-        ["add", "--depth=0", "--max-urls=1", f"--plugins={','.join(plugins)}", url],
-        cwd=initialized_archive,
-        env=env,
-        timeout=600,
-    )
-    assert capture.returncode == 0, capture.stderr + capture.stdout
+    url, env, capture = capture_replay_page(initialized_archive, httpserver, browser_runtime)
     with use_archivebox_db(initialized_archive):
-        snapshot = Snapshot.objects.get(url=url)
+        snapshot = public_replay_snapshot(Snapshot.objects.get(url=url))
         assert snapshot.status == Snapshot.StatusChoices.SEALED
         outputs = set(snapshot.archiveresult_set.filter(status="succeeded").values_list("plugin", flat=True))
         assert {"dom", "singlefile", "readability", "pdf", "screenshot", "archivewebpage", "responses", "wget"} <= outputs, capture.stdout
@@ -1204,8 +1159,20 @@ def test_all_plugin_capture_replay_in_chrome(initialized_archive, browser_runtim
         (directory / "local.html").symlink_to("dom/output.html")
         (directory / "outside.txt").symlink_to(os.path.relpath(other, directory))
 
+    def check_units(frame, *, interactive):
+        # The handler is self-contained. A missing external script must not
+        # make an executable inline handler appear safely disabled.
+        units = frame.locator("#units")
+        expect(units).to_have_text("Metres")
+        units.click()
+        expect(units).to_have_text("Feet" if interactive else "Metres")
+
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=str(browser_runtime["chrome_binary"]), args=browser_runtime["chrome_args"])
+        original = browser.new_page()
+        original.goto(url)
+        check_units(original, interactive=True)
+        original.close()
         for mode in (
             "safe-onedomain-nojsreplay",
             "safe-subdomains-fullreplay",
@@ -1231,6 +1198,13 @@ def test_all_plugin_capture_replay_in_chrome(initialized_archive, browser_runtim
                 assert index.status == 200
                 assert page.locator("metadata-marker").count() == 0
                 web = urlsplit(page.url)
+                # Direct replay can work while every link in the public index
+                # points to a disabled route. Follow the actual saved title.
+                page.locator("a.snapshot-title", has_text="Reading a tide table").click()
+                expect(page.locator("#main-frame")).to_be_visible()
+                if mode == "unsafe-onedomain-noadmin":
+                    assert urlsplit(page.url).path == f"/snapshot/{snapshot.pk.hex}/"
+                messages.clear()
                 response = page.goto(f"{web.scheme}://{web.netloc}{detail}#dom")
                 isolated = mode in ("auto", "safe-subdomains-fullreplay")
                 scriptless = mode == "safe-onedomain-nojsreplay"
@@ -1249,20 +1223,30 @@ def test_all_plugin_capture_replay_in_chrome(initialized_archive, browser_runtim
                     if not scriptless:
                         main = main.frame_locator("#document")
                     live = main.locator("body").element_handle().owner_frame()
-                expect(live.locator("h1")).to_have_text("ArchiveBox consolelog preview fixture")
+                expect(live.locator("h1")).to_have_text("Reading a tide table")
+                # The sandbox gives the saved page an opaque origin. Its
+                # captured stylesheet must still apply without live network access.
+                if scriptless:
+                    expect(live.locator("h1")).to_have_css("color", "rgb(14, 77, 96)")
                 assert (urlsplit(live.url).hostname == f"{subdomain}.archivebox.localhost") == isolated
-                assert ("archivebox-consolelog-preview-fixture" in messages) == (not scriptless)
+                assert ("tide-table-loaded" in messages) == (not scriptless)
+                check_units(live, interactive=not scriptless)
                 root = live.url.split("/dom/")[0] + "/"
                 # Exercise each actual HTML result in the viewer frame, including
                 # nested mirror paths. A blanket download or empty preview fails.
                 for document in documents:
                     rendered = live.goto(root + quote(document.as_posix()))
                     assert rendered.status == 200, (mode, document)
-                    expect(live.locator("body")).to_contain_text("Saved article")
+                    expect(live.locator("body")).to_contain_text("A tide table lists")
                     assert live.locator("metadata-marker").count() == 0
                     if scriptless:
                         assert "script-src 'none'" in rendered.headers["content-security-policy"]
-                        assert "archivebox-consolelog-preview-fixture" not in messages
+                        assert live.evaluate("self.origin") == "null"
+                        # Article extractors can remove controls. Exercise every
+                        # copy which kept one, including the raw HTTP response.
+                        if live.locator("#units").count():
+                            check_units(live, interactive=False)
+                        assert "tide-table-loaded" not in messages
                     else:
                         assert "script-src 'none'" not in rendered.headers.get("content-security-policy", "")
                 listing = page.goto(root + "?files=1")
@@ -1272,12 +1256,28 @@ def test_all_plugin_capture_replay_in_chrome(initialized_archive, browser_runtim
                 assert page.request.get(root + "outside.txt").status == 404
                 local = page.request.get(root + "local.html?raw=1")
                 assert local.status == 200
-                assert "ArchiveBox consolelog preview fixture" in local.text()
+                assert "Reading a tide table" in local.text()
                 if scriptless:
                     policy = local.headers["content-security-policy"]
                     assert "sandbox;" in policy
                     for directive in ("script-src", "object-src", "form-action", "worker-src", "connect-src"):
                         assert f"{directive} 'none'" in policy
+                    # Direct tab navigation and the source viewer's Preview
+                    # button take different paths from the snapshot iframe.
+                    wget = next(path for path in documents if path.parts[0] == "wget")
+                    for query in ("", "?preview=1"):
+                        direct = page.goto(root + quote(wget.as_posix()) + query)
+                        assert direct.status == 200
+                        assert "script-src 'none'" in direct.headers["content-security-policy"]
+                        expect(page.locator("pre.archivebox-text-preview")).to_contain_text("onclick=")
+                        expect(page.locator("#units")).to_have_count(0)
+                        page.get_by_role("button", name="Preview", exact=True).click()
+                        frame = page.locator("iframe.document-preview")
+                        expect(frame).to_have_attribute("sandbox", "")
+                        preview = frame.element_handle().content_frame()
+                        assert preview.evaluate("self.origin") == "null"
+                        check_units(preview, interactive=False)
+                        assert "tide-table-loaded" not in messages
                 # ReplayWeb.page serves its documents inside the worker. Check
                 # that response too, not just the outer Django viewer or files.
                 with page.expect_response(
@@ -1296,9 +1296,15 @@ def test_all_plugin_capture_replay_in_chrome(initialized_archive, browser_runtim
                     assert "sandbox allow-same-origin;" in policy
                     for directive in ("script-src", "object-src", "form-action", "worker-src", "connect-src"):
                         assert f"{directive} 'none'" in policy
-                    # Only the isolated player can activate the recording. Its
-                    # origin and interaction are checked with this same capture
-                    # in the archivewebpage plugin browser suite.
+                    # The native replay document stays passive. Require a
+                    # working interactive copy with a separate opaque origin.
+                    expect(recorded.locator("#caption")).to_have_text("Change caption")
+                    player = page.locator('iframe[title="Archived page"]')
+                    expect(player).to_have_attribute("sandbox", "allow-scripts")
+                    interactive = player.element_handle().content_frame()
+                    assert interactive.evaluate("self.origin") == "null"
+                    interactive.get_by_role("button", name="Change caption").click()
+                    expect(interactive.locator("#caption")).to_have_text("Caption changed")
                     expect(recorded.locator("#caption")).to_have_text("Change caption")
                 else:
                     button.click()
@@ -1309,23 +1315,6 @@ def test_all_plugin_capture_replay_in_chrome(initialized_archive, browser_runtim
         browser.close()
 
 
-@pytest.fixture
-def wacz_source_site(tmp_path):
-    root = tmp_path / "wacz-source"
-    root.mkdir()
-    (root / "text-only.html").write_text("<html><body>Archived plain body text</body></html>", encoding="utf-8")
-    (root / "empty.html").write_text("<html><body></body></html>", encoding="utf-8")
-    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(root)))
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
-
-
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("page_kind", ["example", "text-only", "empty"])
@@ -1333,7 +1322,7 @@ def test_archivewebpage_wacz_preview_serves_real_capture_frame(
     initialized_archive: Path,
     browser_runtime,
     tmp_path: Path,
-    wacz_source_site,
+    httpserver,
     page_kind,
 ) -> None:
     from archivebox.core.routes_util import get_snapshot_subdomain
@@ -1349,15 +1338,20 @@ def test_archivewebpage_wacz_preview_serves_real_capture_frame(
             f"{stage} changed the browser runtime: {node_target} ({node_version}) -> {actual_target} ({actual_version})"
         )
 
-    url = "https://example.com" if page_kind == "example" else f"{wacz_source_site}/{page_kind}.html"
+    httpserver.expect_request("/text-only.html").respond_with_data(
+        "<html><body>Archived plain body text</body></html>",
+        content_type="text/html",
+    )
+    httpserver.expect_request("/empty.html").respond_with_data("<html><body></body></html>", content_type="text/html")
+    url = "https://example.com" if page_kind == "example" else httpserver.url_for(f"/{page_kind}.html")
     expected_text = {"example": "This domain is for use in documentation examples", "text-only": "Archived plain body text", "empty": ""}[
         page_kind
     ]
-    plugins = "archivewebpage,screenshot"
+    plugins = ",".join(all_capture_plugins())
     port = get_free_port()
     env = cli_env(
-        port=port,
-        server=True,
+        BIND_ADDR=f"127.0.0.1:{port}",
+        ALLOWED_HOSTS="*",
         PLUGINS=plugins,
         BASE_URL=f"http://archivebox.localhost:{port}",
         URL_ALLOWLIST="",
@@ -1410,7 +1404,7 @@ def test_archivewebpage_wacz_preview_serves_real_capture_frame(
             timeout=120,
         )
         assert command_result.returncode == 0, f"archivebox add failed:\nSTDOUT:\n{command_result.stdout}\nSTDERR:\n{command_result.stderr}"
-        assert_browser_runtime_unchanged("archivebox add --plugins=archivewebpage")
+        assert_browser_runtime_unchanged("archivebox add")
 
         capture = _get_archivewebpage_capture(initialized_archive, url)
         snapshot_host = f"{get_snapshot_subdomain(capture['snapshot_id'])}.archivebox.localhost:{port}"

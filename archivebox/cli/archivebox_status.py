@@ -26,15 +26,32 @@ def status(out_dir: Path = CONSTANTS.DATA_DIR) -> None:
     from django.db.models import Sum
     from django.db.models.functions import Coalesce
     from archivebox.core.models import ArchiveResult, Snapshot
+    from archivebox.misc.checks import migration_notice
 
     config = get_config()
     User = get_user_model()
+    notice = migration_notice()
+    click.echo(notice["summary"])
+    click.echo(notice["layouts"])
+    if notice["pending"]:
+        click.echo(notice["action"])
+        if notice["command"]:
+            click.echo(notice["command"])
 
     print("[green]\\[*] Scanning archive main index...[/green]")
-    print(f"[yellow]   {out_dir}/*[/yellow]")
-    num_bytes, num_dirs, num_files = get_dir_size(out_dir, recursive=False, pattern="index.")
-    size = printable_filesize(num_bytes)
-    print(f"    Index size: {size} across {num_files} files")
+    from archivebox.misc.db import database_display_location, is_postgres
+
+    if not is_postgres():
+        # A shared SQLite file and its sidecars may live outside DATA_DIR.
+        index = Path(config.DATABASE_NAME).resolve()
+        files = [index.with_name(index.name + suffix) for suffix in ("", "-shm", "-wal", "-journal")]
+        sizes = []
+        for path in files:
+            try:
+                sizes.append(path.stat().st_size)
+            except FileNotFoundError:
+                continue
+        print(f"    Index size: {printable_filesize(sum(sizes))} across {len(sizes)} files")
     print()
 
     snapshots_qs = Snapshot.objects.all()
@@ -45,10 +62,9 @@ def status(out_dir: Path = CONSTANTS.DATA_DIR) -> None:
         legacy_snapshot_dirs = [
             entry for entry in archive_dir.iterdir() if entry.is_dir() and not entry.is_symlink() and Snapshot.is_legacy_archive_dir(entry)
         ]
-    from archivebox.misc.db import database_display_location, is_postgres
-
-    index_location = database_display_location() if is_postgres() else CONSTANTS.SQL_INDEX_FILENAME
-    print(f"    > SQL Main Index: {num_sql_links} links".ljust(36), f"(found in {index_location})")
+    index_location = database_display_location()
+    # Keep the configured path intact even when it exceeds the terminal width.
+    click.echo(f"    > SQL Main Index: {num_sql_links} links".ljust(36) + f" (found in {index_location})")
     print(f"    > JSON Link Details: {len(legacy_snapshot_dirs)} links".ljust(36), f"(found in {archive_dir.name}/*/index.json)")
     print()
     print("[green]\\[*] Scanning archive data directories...[/green]")

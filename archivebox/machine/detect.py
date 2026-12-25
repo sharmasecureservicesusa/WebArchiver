@@ -330,9 +330,12 @@ def get_os_info() -> dict[str, Any]:
 
 
 def get_host_stats() -> dict[str, Any]:
+    from archivebox.config.version import VERSION
+
     try:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_usage = psutil.disk_usage(str(tmp_dir))
+        # disk_usage only needs the filesystem. Sampling each runner's
+        # heartbeat must not create and remove a directory on that volume.
+        tmp_usage = psutil.disk_usage(tempfile.gettempdir())
         app_usage = psutil.disk_usage(str(PACKAGE_DIR))
         data_usage = psutil.disk_usage(str(DATA_DIR))
         mem_usage = psutil.virtual_memory()
@@ -349,6 +352,7 @@ def get_host_stats() -> dict[str, Any]:
         return {
             "sampled_at": time.time(),
             "node": os.environ.get("ARCHIVEBOX_MACHINE_ID", "").strip(),
+            "archivebox_version": VERSION,
             "cpu_boot_time": datetime.fromtimestamp(psutil.boot_time()).isoformat(),
             "cpu_count": psutil.cpu_count(logical=False),
             "cpu_load": psutil.getloadavg(),

@@ -1,0 +1,178 @@
+"""Move a known snapshot between storage layouts under its upload claim."""
+
+import hashlib
+import os
+import re
+from concurrent.futures import FIRST_COMPLETED, wait
+from contextlib import closing
+from itertools import batched
+from pathlib import Path
+
+from django.core.files.storage import FileSystemStorage
+
+from .backends import valid_name
+from .s3 import ArchiveS3Storage, linked_snapshot
+
+
+def move_snapshot(remote, prefixes, *, check, require_index):
+    from .maintenance import remote_files
+    from .workers import _small_s3_uploads
+
+    target, *sources = prefixes
+    s3 = isinstance(remote, ArchiveS3Storage)
+    alias = None
+
+    def listing(prefix):
+        if s3:
+            # Follow no redirects: verification could compare a source with itself.
+            objects = remote.iter_objects(prefix, resolve=False)
+        else:
+            objects = ((name, {"Size": size, "Key": name}) for name, size in remote_files(remote, prefix))
+        result = {}
+        for name, obj in objects:
+            # Rclone wrote zero-byte S3 directory markers at every depth.
+            # Keep source markers in the verified delete set, never in File.
+            marker = s3 and not obj["Size"] and name.endswith("/")
+            if not name.startswith(prefix) or not valid_name(name[:-1] if marker else name) or name in result:
+                raise ValueError(f"Invalid object in {prefix}")
+            if marker and prefix == target:
+                continue
+            # LIST may report a different LastModified for identical bytes.
+            # Compare the object identity and size, not listing timestamps.
+            result[name] = {key: obj[key] for key in ("Key", "Size", "ETag") if key in obj}
+        return result
+
+    if s3:
+        root = target.rstrip("/")
+        base = remote._normalize_name(root, resolve=False)
+        # The alias and the three physical prefixes are independent reads.
+        # Keep writes behind the complete inventory and conflict checks.
+        link = _small_s3_uploads.submit(remote.read_link, base)
+        reads = {p: _small_s3_uploads.submit(listing, p) for p in dict.fromkeys([target, *sources])}
+        alias = link.result()
+        if alias is not None:
+            source = linked_snapshot(root, alias) + "/"
+            if source not in reads:
+                reads[source] = _small_s3_uploads.submit(listing, source)
+        current = reads.pop(target).result()
+        old = {p: future.result() for p, future in reads.items()}
+    else:
+        current = listing(target)
+        old = {p: listing(p) for p in dict.fromkeys(sources) if p != target}
+    if not any(old.values()) and alias is None:
+        if s3:
+            remote._remember_root(root, root)
+        return current
+    if require_index and not any(
+        objects.get(prefix + name, {}).get("Size")
+        for prefix, objects in [(target, current), *old.items()]
+        for name in ("index.jsonl", "index.json")
+    ):
+        raise FileNotFoundError(f"Missing index.jsonl for {target}")
+
+    def digest(obj):
+        if s3:
+            body = remote.transfer_client.get_object(Bucket=remote.bucket_name, Key=obj["Key"])["Body"]
+            with closing(body):
+                return remote._body_digest(body)
+        with remote.open(obj["Key"], "rb") as body:
+            return hashlib.file_digest(body, "sha256").digest()
+
+    def verify(source, dest):
+        if source["Size"] != dest["Size"]:
+            raise FileExistsError(dest["Key"])
+        # Multipart and provider-specific ETags may differ for identical
+        # contents. Stream those comparisons without staging a local archive.
+        if s3 and source["ETag"] == dest["ETag"] and re.fullmatch(r"[a-fA-F0-9]{32}", source["ETag"].strip('"')):
+            return
+        if digest(source) != digest(dest):
+            raise FileExistsError(dest["Key"])
+
+    def copy(source, name):
+        if s3:
+            client = remote.transfer_client
+            key = remote._normalize_name(name, resolve=False)
+            origin = {"Bucket": remote.bucket_name, "Key": source["Key"]}
+            if source["Size"] >= 5_000_000_000:
+                client.copy(origin, remote.bucket_name, key)
+            else:
+                client.copy_object(Bucket=remote.bucket_name, Key=key, CopySource=origin)
+        elif isinstance(remote, FileSystemStorage):
+            path = Path(remote.path(name))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.link(remote.path(source["Key"]), path)
+        else:
+            with remote.open(source["Key"], "rb") as stream:
+                if remote.save(name, stream) != name:
+                    raise FileExistsError(name)
+
+    plan = {}
+    for prefix, objects in old.items():
+        for key, source in objects.items():
+            if key.endswith("/"):
+                continue
+            name = target + key.removeprefix(prefix)
+            if name in current or name in plan:
+                verify(source, current.get(name) or plan[name])
+            else:
+                plan[name] = source
+
+    # Check all known conflicts before starting any copy. If interrupted,
+    # already verified destination objects become no-ops on the next pass.
+    pending = set()
+    try:
+        for i, (name, obj) in enumerate(plan.items()):
+            # Keep the same bounded window and claim checks, but refill idle
+            # workers immediately. A slow B2 copy used to block the next 64.
+            if len(pending) == 64:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    future.result()
+            if i % 64 == 0:
+                check()
+            if s3:
+                pending.add(_small_s3_uploads.submit(copy, obj, name))
+            else:
+                copy(obj, name)
+        for future in pending:
+            future.result()
+    finally:
+        # Never release the upload claim with copies still in flight.
+        for future in pending:
+            future.cancel()
+        wait(pending)
+    published = listing(target)
+    for name, obj in plan.items():
+        verify(obj, published[name])
+    for name, obj in current.items():
+        if published.get(name) != obj:
+            raise OSError(f"Destination changed during migration: {name}")
+    for prefix, objects in old.items():
+        if objects and listing(prefix) != objects:
+            raise OSError(f"Source changed during migration: {prefix}")
+    check()
+    if s3 and alias is not None:
+        if remote.read_link(base) != alias or not published:
+            raise OSError(f"Changed or empty directory link: {target}")
+        remote.transfer_client.delete_object(Bucket=remote.bucket_name, Key=base + remote.link_suffix)
+    if s3:
+        remote._remember_root(root, root)
+    # A failed delete leaves the verified target intact. Repeating the
+    # move checks it again and retires only the remaining source keys.
+    for prefix, objects in old.items():
+        keys = sorted(objects, key=lambda name: name in (prefix + "index.jsonl", prefix + "index.json"))
+        for batch in batched(keys, 500):
+            check()
+            if s3:
+                response = remote.transfer_client.delete_objects(
+                    Bucket=remote.bucket_name,
+                    Delete={"Objects": [{"Key": objects[name]["Key"]} for name in batch], "Quiet": True},
+                )
+                if response.get("Errors"):
+                    raise OSError(f"Could not retire all objects in {prefix}")
+            else:
+                for name in batch:
+                    remote.delete(name)
+        if objects and listing(prefix):
+            raise OSError(f"Source still present after migration: {prefix}")
+    return published

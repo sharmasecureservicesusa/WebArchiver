@@ -1,3 +1,6 @@
+# ci-workers: 1
+# Each view runs a real server, Chromium and SQLite indexer. Running
+# them together can starve the server while the browser waits for progress.
 """Exercise the actual mobile editor, including remounts after a streamed search."""
 
 import re
@@ -15,7 +18,7 @@ def test_operator_editor_on_phone(live_server, admin_user, crawl, browser_runtim
 
     port = urlsplit(live_server.url).port
     machine = Machine.current()
-    machine.config = {**machine.config, "BASE_URL": f"http://archivebox.localhost:{port}"}
+    machine.config = {**machine.config, "BASE_URL": f"http://archivebox.localhost:{port}", "SEARCH_BACKEND_WORD2VEC_ENABLED": True}
     machine.save(update_fields=["config"])
     tagged = Snapshot.objects.create(url="https://example.org/one", title="Tagged page", crawl=crawl)
     tagged.tags.add(Tag.objects.create(name="ABC:DEF", created_by=admin_user))
@@ -53,6 +56,56 @@ def test_operator_editor_on_phone(live_server, admin_user, crawl, browser_runtim
             # Newly inserted SVG uses resolve on a render frame even when the
             # sprite is already in the browser's HTTP cache.
             page.wait_for_function("use => use.getBBox().width > 0", arg=icon.element_handle())
+
+        expect(field.locator(".filter-badge")).to_have_text("failed_plugins__gt:5")
+        expect_icon_painted(field.locator(".badge-icon use"))
+
+        field.fill("output_size__")
+        lookups = ["exact", "not_exact", "gt", "gte", "lt", "lte", "in", "not_in", "isnull", "present"]
+        expect(options.locator(".suggestion-name")).to_have_text([f"output_size__{op}:" for op in lookups])
+        field.fill("~tags__name__ist")
+        expect(options.locator(".suggestion-name")).to_have_text(["tags__name__istartswith:"])
+        field.press("Tab")
+        expect(hidden).to_have_value("~tags__name__istartswith:")
+
+        names = options.locator(".suggestion-name")
+        field.fill("archiveresult__yt")
+        expect(names).to_have_text(["archiveresult__ytdlp__"])
+        field.press("Tab")
+        page.keyboard.type("output_size__")
+        expect(names).to_have_text([f"archiveresult__ytdlp__output_size__{op}:" for op in lookups])
+        page.keyboard.type("gt")
+        expect(names).to_have_count(2)
+        field.press("Tab")
+        page.keyboard.type("10MB ")
+        expect(field.locator(".django-filter")).to_have_text("archiveresult__ytdlp__output_size__gt:10MB")
+        expect(hidden).to_have_value("archiveresult__ytdlp__output_size__gt:10MB ")
+        for path, op in (
+            ("ytdlp__succeeded__output_str", "icontains"),
+            ("ytdlp__output_files", "has_key"),
+            ("chrome__on_snapshot__30_chrome_navigate__failed__output_json__status", "iregex"),
+            ("wget__process__stderr", "regex"),
+        ):
+            field.fill(f"archiveresult__{path}__{op}")
+            expect(names).to_have_text([f"archiveresult__{path}__{op}:"])
+            assert options.first.evaluate("row => row.scrollWidth <= row.clientWidth")
+
+        query = "(output_size__gt:60MB OR (plugins:podcast_archiver AND output_size__gt:50MB))"
+        field.fill(query)
+        field.press("Escape")
+        field.press("Tab")
+        expect(hidden).to_have_value(query)
+        badges = field.locator(".filter-badge:has(.badge-icon)")
+        expect(badges).to_have_text(["output_size__gt:60MB", "plugins:podcast_archiver", "output_size__gt:50MB"])
+        colors = badges.evaluate_all("badges => badges.map(badge => getComputedStyle(badge).backgroundColor)")
+        assert colors[0] == colors[2] != colors[1]
+
+        field.fill('similar:"radio shows" ')
+        field.press("Escape")
+        field.press("Tab")
+        expect(badges).to_have_text('similar:"radio shows"')
+        expect(badges.locator("[data-icon]")).to_have_attribute("data-icon", "≈")
+        expect(hidden).to_have_value('similar:"radio shows" ')
 
         field.fill('"ABC:DEF" tag:"ABC:DEF" ')
         field.press("Escape")
@@ -173,6 +226,7 @@ def test_standalone_mobile_search_submits_from_keyboard(live_server, crawl, brow
         url = f"http://web.archivebox.localhost:{port}/public/search-field/"
         desktop = browser.new_page()
         desktop.goto(url)
+        assert "archiveresult" not in desktop.locator(".abx-search-field").get_attribute("data-lookups")
         expect(desktop.get_by_role("button", name="Search", exact=True)).to_be_visible()
         assert desktop.evaluate("typeof window.archiveBoxFocusSearch") == "undefined"
         for width in (320, 430, 844):
@@ -197,6 +251,7 @@ def test_standalone_mobile_search_submits_from_keyboard(live_server, crawl, brow
             examples.tap()
             phone.get_by_role("option", name="created_at__past_days:7", exact=True).tap()
             expect(phone.locator("input[name=q]")).to_have_value("created_at__past_days:7 ")
+            expect(editor.locator(".filter-badge")).to_have_text("created_at__past_days:7")
             expect(phone.locator(".abx-query-control")).to_have_css("background-color", "rgb(255, 255, 255)")
             editor.fill('title:"Mobile keyboard"')
             editor.press("Enter")
@@ -322,7 +377,7 @@ def test_editor_searches_only_within_active_view(live_server, admin_user, crawl,
     # Each near miss differs on exactly one facet. This catches any one filter
     # being dropped even when all the other filters survive a form replacement.
     for name in ("Match", "Other result", "Wrong folder", "Wrong tag", "Wrong domain", "Wrong status", "Private"):
-        host = "other.test" if name == "Wrong domain" else "notes.test"
+        host = "www.freebsd.org" if name == "Wrong domain" else "news.ycombinator.com"
         snapshot = Snapshot.objects.create(
             crawl=crawl,
             url=f"https://{host}/{name.replace(' ', '-')}",
@@ -333,7 +388,7 @@ def test_editor_searches_only_within_active_view(live_server, admin_user, crawl,
         )
         snapshot.save_tags(["other" if name == "Wrong tag" else "notes"])
     tag_id = Snapshot.objects.get(title="Match").tags.get().pk
-    params = {"folder": str(folder.pk), "tag": str(tag_id), "domain": "notes.test"}
+    params = {"folder": str(folder.pk), "tag": str(tag_id), "domain": "news.ycombinator.com"}
     if surface == "admin":
         params.update(snapshot_status="sealed", permissions="public")
     with sync_playwright() as pw:
@@ -432,14 +487,14 @@ def test_progress_stays_visible_until_late_file_hit(archivebox_daemon_server, br
     port = server.port
     with use_archivebox_db(server.data_dir):
         owner = get_user_model().objects.create_superuser(username="stream-reader", password="testpassword")
-        crawl = Crawl.objects.create(urls="https://scoped.example", created_by=owner, status="sealed", retry_at=None)
+        crawl = Crawl.objects.create(urls="https://www.jonashietala.se", created_by=owner, status="sealed", retry_at=None)
         for i in range(15):
             snap = Snapshot.objects.create(
                 id=UUID(int=i + 1),
                 crawl=crawl,
                 status="sealed",
                 retry_at=None,
-                url=f"https://scoped.example/{i}",
+                url=f"https://www.jonashietala.se/{i}",
                 title="Early metadata" if i == 0 else "Late content" if i == 14 else f"Unmatched {i}",
                 config={"PERMISSIONS": "public"},
             )

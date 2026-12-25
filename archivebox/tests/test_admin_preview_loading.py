@@ -61,13 +61,13 @@ def test_thumbnail_card_covers_the_initial_only_when_it_has_content(snapshot, ad
     machine.config = {**machine.config, "BASE_URL": f"http://archivebox.localhost:{port}", "PUBLIC_INDEX": True}
     machine.save(update_fields=["config"])
     responses_snapshot = Snapshot.objects.create(
-        url="https://responses.example/",
+        url="https://rust-lang.org/",
         title="Captured responses",
         crawl=snapshot.crawl,
         config={"PERMISSIONS": "public"},
     )
     save_output(responses_snapshot, "responses")
-    for host, available in (("missing.example", False), ("available.example", True)):
+    for host, available in (("mozilla.org", False), ("archive.org", True)):
         saved = Snapshot.objects.create(url=f"https://{host}/", title=host, crawl=snapshot.crawl, config={"PERMISSIONS": "public"})
         content = b'<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28"><rect width="28" height="28" fill="green"/></svg>'
         if available:
@@ -97,9 +97,9 @@ def test_thumbnail_card_covers_the_initial_only_when_it_has_content(snapshot, ad
         else:
             target = f"http://archivebox.localhost:{port}/public/"
         page.goto(target)
-        broken = page.get_by_role("img", name="Preview of missing.example", exact=True)
-        working = page.get_by_role("img", name="Preview of available.example", exact=True)
-        responses = page.get_by_role("img", name="Preview of responses.example", exact=True)
+        broken = page.get_by_role("img", name="Preview of mozilla.org", exact=True)
+        working = page.get_by_role("img", name="Preview of archive.org", exact=True)
+        responses = page.get_by_role("img", name="Preview of rust-lang.org", exact=True)
         if view == "admin":
             for thumbnail, initial in ((broken, "M"), (working, "A"), (responses, "R")):
                 expect(thumbnail.locator("iframe, img")).to_have_count(0)
@@ -271,6 +271,27 @@ def test_admin_previews_load_without_scrolling_and_after_panel_navigation(snapsh
         print("NOJS", {"letter_visible": True, "native_link_opened": True, "inert_templates": 50})
         nojs.close()
         browser.close()
+
+
+def test_pdf_grid_thumbnail_with_multiline_title(admin_client, snapshot):
+    from archivebox.core.list_results_util import snapshot_related_files
+    from archivebox.core.models import ArchiveResult
+
+    name = "papersdl/Ring-opening metathesis polymerization of\n  N\n  -methylpyridinium.pdf.png"
+    path = snapshot.output_dir / "pdftoppm" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(Path(__file__).parents[2] / "publicsite/assets/social-card.png", path)
+    ArchiveResult.objects.create(
+        snapshot=snapshot,
+        plugin="pdftoppm",
+        status="succeeded",
+        output_files={name: {"size": path.stat().st_size, "mimetype": "image/png"}},
+    )
+    url = snapshot_related_files([snapshot], ["pdftoppm"], {})[snapshot.pk]["pdftoppm/" + name]
+    assert "%0A" in url
+    response = admin_client.get(url, HTTP_HOST=ADMIN_TEST_HOST)
+    assert response.status_code == 200
+    assert response["Content-Type"] == "image/jpeg"
 
 
 @pytest.mark.parametrize(("asset", "dimensions"), [("social-card.png", (400, 210)), ("share-iphone.png", (400, 400))])

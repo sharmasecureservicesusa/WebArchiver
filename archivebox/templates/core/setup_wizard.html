@@ -8,10 +8,13 @@
     <div class="abx-setup-heading">
       <div class="abx-setup-eyebrow">First-time server setup</div>
       <h2 id="archivebox-setup-title">Set up ArchiveBox <code>{{ display_host|default:canonical_host }}</code></h2>
+      <p>To use the defaults, choose <b>Finish setup</b> once the address check passes.</p>
     </div>
     <div class="abx-setup-sections">
     <details data-section="ingress" data-status="pending">
-      <summary>Set up Ingress <small>BASE_URL, SSL, DNS and SERVER_SECURITY_MODE</small></summary>
+      <summary>Ingress: How you access your ArchiveBox Server's main HTTP URL
+        <small>Use localhost for this computer or configure a domain and HTTPS for remote access.</small>
+      </summary>
       <div class="abx-setup-body">
         <p>Choose the address people use to open ArchiveBox. DNS directs browsers to your server, TLS protects the connection, and the security mode determines how archived pages replay.</p>
         <div class="plugin-config-grid" data-setting="BASE_URL"></div>
@@ -105,14 +108,36 @@
       </div>
     </details>
     <details data-section="auth" data-status="ready">
-      <summary>Set up Auth <small>django-allauth and LDAP</small></summary>
+      <summary>Auth: Sign-in method &amp; password reset setup
+        <small>Use SMTP for password reset emails and django-allauth or LDAP for sign-in.</small>
+      </summary>
       <div class="abx-setup-body">
-        <p>Sign in with your admin account, connect a social provider or use your organization’s directory.</p>
+        <p>Use your email provider’s outgoing mail settings and a From address authorized to send through that server.</p>
+        <fieldset class="abx-question" data-smtp>
+          <legend>SMTP for password resets</legend>
+          <label data-setting="EMAIL_HOST">SMTP host</label>
+          <label data-setting="EMAIL_PORT">Port</label>
+          <label>Encryption
+            <select id="archivebox-setup-encryption">
+              <option value="tls">STARTTLS</option>
+              <option value="ssl">SSL/TLS</option>
+              <option value="none">None</option>
+            </select>
+          </label>
+          <label data-setting="EMAIL_HOST_USER">Username</label>
+          <label data-setting="EMAIL_HOST_PASSWORD">Password</label>
+          <label data-setting="DEFAULT_FROM_EMAIL">From address</label>
+          <div hidden data-setting="EMAIL_USE_TLS"></div>
+          <div hidden data-setting="EMAIL_USE_SSL"></div>
+        </fieldset>
+        <p>Use django-allauth for services like Google and GitHub, or LDAP for your organization’s directory.</p>
         <div data-auth></div>
       </div>
     </details>
     <details data-section="permissions" data-status="ready">
-      <summary>Set up Permissions <small>Submissions and snapshot visibility</small></summary>
+      <summary>Permissions: Which users can see captures and submit new URLs
+        <small>Choose default visibility and when to offer staff sign-in.</small>
+      </summary>
       <div class="abx-setup-body">
         <div class="plugin-config-grid">
           <div data-setting="PUBLIC_ADD_VIEW"></div>
@@ -128,15 +153,22 @@
       </div>
     </details>
     <details data-section="storage" data-status="ready">
-      <summary>Set up Storage <small>Local filesystem or remote storage</small></summary>
+      <summary>Storage: Where your data is stored
+        <small>Store captures locally by default or upload them to remote storage.</small>
+      </summary>
       <iframe title="Storage setup" data-src="{% url 'storage:index' %}?setup=1"></iframe>
     </details>
-    <details data-section="providers" data-status="{% if has_provider %}ready{% else %}warning{% endif %}">
-      <summary>Set up LLM API Keys <small>Optional · Agent and browser importers</small></summary>
+    <details data-section="providers" data-status="{% if has_provider %}ready{% else %}optional{% endif %}">
+      <summary>AI: Setup Inference Providers for AI-Based Features (Optional)
+        <small>Connect a model provider for the ArchiveBox Agent and AI-assisted browser imports.</small>
+      </summary>
       <iframe title="LLM Provider API Keys" data-src="{% url 'importers:index' %}?setup=1"></iframe>
     </details>
     <details data-section="persona" data-status="ready">
-      <summary>Set up your Archiving Persona (Login and Configuration Profile) <small>{{ persona_name }} · Crawl Defaults</small></summary>
+      <summary>Persona: Logins &amp; configurations used during archiving
+        <small>Set crawl limits and use browser sessions for pages that require a login.</small>
+      </summary>
+      <div class="abx-setup-body"><p>These defaults apply to new crawls using the <b>{{ persona_name }}</b> Persona.</p></div>
       <iframe title="Archiving Persona" data-src="{{ persona_url }}?setup=1#plugin-panel-system-crawl_defaults"></iframe>
     </details>
     </div>

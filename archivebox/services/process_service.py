@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import json
+import logging
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import ClassVar
@@ -12,7 +13,7 @@ from asgiref.sync import sync_to_async
 from django.utils import timezone
 
 from abxbus import BaseEvent
-from abx_dl.events import CrawlCleanupEvent, CrawlCompletedEvent, ProcessCompletedEvent, ProcessStartedEvent, SnapshotEvent
+from abx_dl.events import ProcessCompletedEvent, ProcessStartedEvent, SnapshotEvent
 from abx_dl.services.base import BaseService
 
 
@@ -26,6 +27,53 @@ def parse_event_datetime(value: str | None):
     if timezone.is_naive(dt):
         return timezone.make_aware(dt, timezone.get_current_timezone())
     return dt
+
+
+async def save_hook_event(callback, event, *args, **kwargs):
+    """Time the existing thread-sensitive handoff without logging hook inputs."""
+    from django.db import connection
+
+    queued = time.monotonic()
+    timestamp = parse_event_datetime(event.start_ts if isinstance(event, ProcessStartedEvent) else event.end_ts)
+    age = (timezone.now() - timestamp).total_seconds() if timestamp else 0
+    queries = 0
+    driver = 0.0
+
+    def measure(execute, sql, params, many, context):
+        nonlocal queries, driver
+        before = time.monotonic()
+        queries += 1
+        try:
+            return execute(sql, params, many, context)
+        finally:
+            driver += time.monotonic() - before
+
+    def save():
+        entered = time.monotonic()
+        cpu = time.thread_time()
+        # Django's migration guard surrounds this wrapper. Driver time is
+        # nested in worker time, which also includes guard checks and commit.
+        with connection.execute_wrapper(measure):
+            result = callback(event, *args, **kwargs)
+        return result, entered, time.monotonic(), time.thread_time() - cpu
+
+    result, entered, finished, cpu = await sync_to_async(save, thread_sensitive=True)()
+    returned = time.monotonic()
+    if age + returned - queued >= 1 or os.environ.get("ARCHIVEBOX_PERF_TRACE") == "1":
+        logging.getLogger(__name__).info(
+            "PERF_TRACE label=%s hook=%s pid=%s before_ms=%.1f queue_ms=%.1f worker_ms=%.1f cpu_ms=%.1f queries=%d driver_ms=%.1f resume_ms=%.1f",
+            callback.__name__,
+            event.hook_name,
+            getattr(event, "pid", 0),
+            age * 1000,
+            (entered - queued) * 1000,
+            (finished - entered) * 1000,
+            cpu * 1000,
+            queries,
+            driver * 1000,
+            (returned - finished) * 1000,
+        )
+    return result
 
 
 def current_network_interface_with_machine():
@@ -60,8 +108,6 @@ class ProcessService(BaseService):
     LISTENS_TO: ClassVar[list[type[BaseEvent]]] = [
         ProcessStartedEvent,
         ProcessCompletedEvent,
-        CrawlCleanupEvent,
-        CrawlCompletedEvent,
     ]
     EMITS: ClassVar[list[type[BaseEvent]]] = []
 
@@ -69,15 +115,9 @@ class ProcessService(BaseService):
         self._iface = None
         self._crawl_config = None
         self._env_configs = {}
-        self._completed_queue: asyncio.Queue[tuple[ProcessCompletedEvent, contextvars.Context, asyncio.Future[dict | None]]] = (
-            asyncio.Queue()
-        )
-        self._completed_worker: asyncio.Task | None = None
         super().__init__(bus)
         self.bus.on(ProcessStartedEvent, self.on_ProcessStartedEvent__save_to_db)
         self.bus.on(ProcessCompletedEvent, self.on_ProcessCompletedEvent__save_to_db)
-        self.bus.on(CrawlCleanupEvent, self.on_CrawlCleanupEvent__flush_completed)
-        self.bus.on(CrawlCompletedEvent, self.on_CrawlCompletedEvent__flush_completed)
 
     def record_crawl_config(self, machine, persona, crawl):
         from archivebox.machine.models import ConfigSet
@@ -135,67 +175,74 @@ class ProcessService(BaseService):
             ).pk
         return self._env_configs[key], {key: value for key, value in env.items() if key not in shared}
 
-    async def current_iface(self):
+    def current_iface(self):
         if self._iface is None:
-            self._iface = await sync_to_async(current_network_interface_with_machine, thread_sensitive=True)()
+            self._iface = current_network_interface_with_machine()
         return self._iface
 
     async def on_ProcessStartedEvent__save_to_db(self, event: ProcessStartedEvent) -> dict:
+        process = await save_hook_event(self._save_started_process_to_db, event)
+        if event.hook_name.startswith("on_Snapshot"):
+            snapshot_event = await self.bus.find(
+                SnapshotEvent,
+                past=True,
+                future=False,
+                where=lambda candidate: self.bus.event_is_child_of(event, candidate),
+            )
+            if snapshot_event is not None:
+                from .archive_result_service import mark_archiveresult_started
+
+                await save_hook_event(
+                    mark_archiveresult_started,
+                    event,
+                    snapshot_id=snapshot_event.snapshot_id,
+                    process_id=str(process.id),
+                )
+        return process.to_json()
+
+    def _save_started_process_to_db(self, event: ProcessStartedEvent):
         from archivebox.machine.models import PROCESS_STDERR_FILE_KEY, PROCESS_STDOUT_FILE_KEY, Process
 
-        iface = await self.current_iface()
-        owner = await sync_to_async(Process.current, thread_sensitive=True)()
+        iface = self.current_iface()
+        owner = Process.current()
         process_type = event.process_type or Process.TypeChoices.HOOK
         worker_type = event.worker_type or ""
         started_at = parse_event_datetime(event.start_ts)
         if started_at is None:
             raise ValueError("ProcessStartedEvent.start_ts is required")
-        if event.pid:
-            process_query = Process.objects.filter(machine=iface.machine, pid=event.pid, started_at=started_at)
-        else:
-            process_query = Process.objects.filter(
-                machine=iface.machine,
-                process_type=process_type,
-                worker_type=worker_type,
-                pwd=event.output_dir,
-                started_at=started_at,
-            )
-        process = await process_query.order_by("-modified_at").afirst()
         process_env = normalize_process_env(event.env)
         # Only the host executor can identify these files; never trust child env.
         process_env[PROCESS_STDOUT_FILE_KEY] = str(event.stdout_file)
         process_env[PROCESS_STDERR_FILE_KEY] = str(event.stderr_file)
-        if process is None:
-            # Every hook start lands here. Insert the row complete, binary
-            # included, rather than inserting it and then rewriting every
-            # column again: the runner's single DB thread is shared by all
-            # concurrent hooks' starts, results and completions.
-            process = Process(
-                machine=iface.machine,
-                iface=iface,
-                parent_id=owner.id,
-                process_type=process_type,
-                worker_type=worker_type,
-                pwd=event.output_dir,
-                cmd=[event.hook_path, *event.hook_args],
-                env=process_env,
-                timeout=event.timeout,
-                pid=event.pid or None,
-                url=event.url or None,
-                started_at=started_at,
-                status=Process.StatusChoices.RUNNING,
-                retry_at=None,
-            )
-            await sync_to_async(process.hydrate_binary_from_context, thread_sensitive=True)(
-                plugin_name=event.plugin_name,
-                hook_path=event.hook_path,
-            )
-            await process.asave(force_insert=True)
+        process = Process(
+            machine=iface.machine,
+            iface=iface,
+            parent_id=owner.id,
+            process_type=process_type,
+            worker_type=worker_type,
+            pwd=event.output_dir,
+            cmd=[event.hook_path, *event.hook_args],
+            env=process_env,
+            timeout=event.timeout,
+            pid=event.pid or None,
+            url=event.url or None,
+            started_at=started_at,
+            status=Process.StatusChoices.RUNNING,
+            retry_at=None,
+        )
+        prior_id, subscribed = process.prepare_hook_start(
+            plugin_name=event.plugin_name,
+            hook_path=event.hook_path,
+        )
+        if prior_id is None:
+            process.save(force_insert=True, hook_subscribed=subscribed)
         else:
+            binary_id = process.binary_id
+            process = Process.objects.get(pk=prior_id)
             if process.iface_id != iface.id or process.machine_id != iface.machine_id:
                 process.iface = iface
                 process.machine = iface.machine
-                await process.asave(update_fields=["iface", "machine", "modified_at"])
+                process.save(update_fields=["iface", "machine", "modified_at"])
 
             process.pwd = event.output_dir
             process.parent_id = process.parent_id or owner.id
@@ -210,11 +257,8 @@ class ProcessService(BaseService):
             process.started_at = started_at
             process.status = process.StatusChoices.RUNNING
             process.retry_at = None
-            await sync_to_async(process.hydrate_binary_from_context, thread_sensitive=True)(
-                plugin_name=event.plugin_name,
-                hook_path=event.hook_path,
-            )
-            await Process.objects.filter(id=process.id).aupdate(
+            process.binary_id = binary_id or process.binary_id
+            Process.objects.filter(id=process.id).update(
                 parent_id=process.parent_id,
                 pwd=process.pwd,
                 cmd=process.cmd,
@@ -230,63 +274,30 @@ class ProcessService(BaseService):
                 binary_id=process.binary_id,
                 modified_at=timezone.now(),
             )
-        if event.hook_name.startswith("on_Snapshot"):
-            snapshot_event = await self.bus.find(
-                SnapshotEvent,
-                past=True,
-                future=False,
-                where=lambda candidate: self.bus.event_is_child_of(event, candidate),
-            )
-            if snapshot_event is not None:
-                from .archive_result_service import mark_archiveresult_started
-
-                await sync_to_async(mark_archiveresult_started, thread_sensitive=True)(
-                    event,
-                    snapshot_id=snapshot_event.snapshot_id,
-                    process_id=str(process.id),
-                )
-        return process.to_json()
-
-    async def _completed_worker_loop(self) -> None:
-        while True:
-            event, context, result = await self._completed_queue.get()
-            try:
-                # The queue serializes writes, but each item belongs to its own
-                # event handler. A long-lived consumer otherwise inherits the
-                # first completion's trace and attributes every later query to it.
-                value = await asyncio.create_task(self._save_completed_process_to_db(event), context=context)
-                if not result.done():
-                    result.set_result(value)
-            except Exception as error:
-                if not result.done():
-                    result.set_exception(error)
-            finally:
-                self._completed_queue.task_done()
-
-    def _ensure_completed_worker(self) -> None:
-        if self._completed_worker is None or self._completed_worker.done():
-            self._completed_worker = asyncio.create_task(self._completed_worker_loop(), context=contextvars.Context())
+        return process
 
     async def on_ProcessCompletedEvent__save_to_db(self, event: ProcessCompletedEvent) -> dict | None:
-        self._ensure_completed_worker()
-        result = asyncio.get_running_loop().create_future()
-        await self._completed_queue.put((event, contextvars.copy_context(), result))
-        return await result
+        # Django already serializes thread-sensitive calls. A second queue
+        # made every exit wait for every earlier exit to rejoin the ORM
+        # executor between queries. Submit once, keeping ordinary autocommit
+        # so no database lock spans config processing or another statement.
+        write = asyncio.create_task(save_hook_event(self._save_completed_process_to_db, event))
+        try:
+            return await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # Cleanup must see the real exit even if the waiter timed out.
+            await write
+            raise
 
-    async def flush_completed(self) -> None:
-        await self._completed_queue.join()
+    def _save_completed_process_to_db(self, event: ProcessCompletedEvent) -> dict | None:
+        from django.db.models import Exists
+        from django.db.models.fields.json import KeyTextTransform
 
-    async def on_CrawlCleanupEvent__flush_completed(self, event: CrawlCleanupEvent) -> None:
-        await self.flush_completed()
-
-    async def on_CrawlCompletedEvent__flush_completed(self, event: CrawlCompletedEvent) -> None:
-        await self.flush_completed()
-
-    async def _save_completed_process_to_db(self, event: ProcessCompletedEvent) -> dict | None:
+        from archivebox.api.webhook_events import hook_subscriptions
         from archivebox.machine.models import PROCESS_STDERR_FILE_KEY, PROCESS_STDOUT_FILE_KEY, Process
 
-        iface = await self.current_iface()
-        owner = await sync_to_async(Process.current, thread_sensitive=True)()
+        iface = self.current_iface()
+        owner = Process.current()
         process_type = event.process_type or Process.TypeChoices.HOOK
         worker_type = event.worker_type or ""
         started_at = parse_event_datetime(event.start_ts)
@@ -302,10 +313,22 @@ class ProcessService(BaseService):
                 pwd=event.output_dir,
                 started_at=started_at,
             )
-        process = await process_query.order_by("-modified_at").afirst()
+        # Background hooks exit together. Read only the two live paths from
+        # the original environment and check Rules in the same round trip,
+        # so their serialized writes don't wait on redundant network reads.
+        process = (
+            process_query.defer("env", "stdout", "stderr")
+            .annotate(
+                recorded_stdout=KeyTextTransform(PROCESS_STDOUT_FILE_KEY, "env"),
+                recorded_stderr=KeyTextTransform(PROCESS_STDERR_FILE_KEY, "env"),
+                hook_subscribed=Exists(hook_subscriptions(Process)),
+            )
+            .order_by("-modified_at")
+            .first()
+        )
         process_env = normalize_process_env(event.env)
         if process is None:
-            await Process.objects.acreate(
+            process = Process.objects.create(
                 machine=iface.machine,
                 iface=iface,
                 parent_id=owner.id,
@@ -321,14 +344,13 @@ class ProcessService(BaseService):
                 status=Process.StatusChoices.RUNNING,
                 retry_at=None,
             )
-            process = await process_query.order_by("-modified_at").afirst()
-            if process is None:
-                return
 
         # Completion archives failed/cancelled logs under their original unique
         # names; successful logs are deleted. Preserve exact live paths otherwise.
-        for key in (PROCESS_STDOUT_FILE_KEY, PROCESS_STDERR_FILE_KEY):
-            recorded = process.get_process_env_value(key)
+        for key, recorded in (
+            (PROCESS_STDOUT_FILE_KEY, getattr(process, "recorded_stdout", None)),
+            (PROCESS_STDERR_FILE_KEY, getattr(process, "recorded_stderr", None)),
+        ):
             if isinstance(recorded, str) and recorded:
                 process_env[key] = (
                     str(Path(event.output_dir) / Path(recorded).name) if event.exit_code != 0 or event.cancelled else recorded
@@ -338,7 +360,7 @@ class ProcessService(BaseService):
         # the exit status so interrupted writes never leave a partial env.
         config_set_id = None
         if process_type == Process.TypeChoices.HOOK and self._crawl_config is not None:
-            config_set_id, process_env = await sync_to_async(self.split_env, thread_sensitive=True)(process_env)
+            config_set_id, process_env = self.split_env(process_env)
         missing_cmd = not process.cmd
         updates = {
             "machine_id": iface.machine_id,
@@ -362,7 +384,7 @@ class ProcessService(BaseService):
         }
         if missing_cmd:
             updates["cmd"] = [event.hook_path, *event.hook_args]
-        await Process.objects.filter(id=process.id).aupdate(**updates)
+        Process.objects.filter(id=process.id).update(hook_subscribed=getattr(process, "hook_subscribed", None), **updates)
         for key, value in updates.items():
             setattr(process, key, value)
         return process.to_json()

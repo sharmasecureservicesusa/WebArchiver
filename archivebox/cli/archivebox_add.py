@@ -52,6 +52,14 @@ def _collect_input_urls(args: tuple[str, ...], *, parser: str = "auto") -> list[
     return urls
 
 
+def http_add_label(origin: str, source: str) -> str:
+    # Both extension submission paths share endpoints with other clients.
+    # Origin is a display hint only. Never store arbitrary header values.
+    if origin.startswith(("chrome-extension://", "moz-extension://", "safari-web-extension://")):
+        source = "Browser Extension"
+    return f"archivebox add (from {source})"
+
+
 @enforce_types
 def add(
     urls: str | list[str],
@@ -73,6 +81,7 @@ def add(
     created_by_id: int | None = None,
     config: dict[str, Any] | None = None,
     folder_id: UUID | None = None,
+    label: str = "",
 ) -> tuple[Crawl, QuerySet[Snapshot]]:
     """Add a URL list or imported URL document to a new Crawl."""
 
@@ -183,6 +192,15 @@ def add(
     # stripped by Crawl.save() and rederived when hooks run.
     crawl_config.update(config_overrides)
 
+    # A single URL is also the crawl's public-facing source. Resolve it before
+    # taking the queue lock. Mixed imports are classified per Snapshot below.
+    from archivebox.core.permissions import PERMISSIONS_PRIVATE
+    from archivebox.misc.util import is_public_target
+
+    if crawl_config["PERMISSIONS"] != PERMISSIONS_PRIVATE and source_text.startswith(("https://", "http://")) and "\n" not in source_text:
+        if not is_public_target(source_text):
+            crawl_config["PERMISSIONS"] = PERMISSIONS_PRIVATE
+
     # Crawl.urls is the user's submitted source, not a derived work queue for
     # this add path. Keeping it byte-for-byte readable is what lets API/UI/CLI
     # callers audit or resume imports without losing RSS/Netscape/JSON metadata
@@ -194,7 +212,7 @@ def add(
             tags_str=tag,
             folder_id=folder_id,
             persona_id=persona_obj.id,
-            label=f"{USER}@{HOSTNAME} $ {cmd_str} [{timestamp}]",
+            label=label or f"{USER}@{HOSTNAME} $ {cmd_str} [{timestamp}]"[:64],
             created_by_id=created_by_id,
             status=Crawl.StatusChoices.QUEUED,
             retry_at=None if index_only else timezone.now(),
@@ -254,6 +272,7 @@ def add(
             foreground_runner_owner,
             standby_until_foreground_runner_needed,
         )
+        from archivebox.workers.models import RETRY_AT_MAX
         from archivebox.workers.supervisord_util import get_existing_supervisord_process, run_runner_worker, stop_own_supervisord_process
 
         assert command is not None
@@ -264,8 +283,9 @@ def add(
             raise KeyboardInterrupt
 
         def crawl_is_complete() -> bool:
-            crawl.refresh_from_db(fields=["status"])
-            return crawl.status not in crawl.RUNNABLE_STATES
+            # A queued crawl with only paused snapshots cannot run until a user resumes one.
+            crawl.refresh_from_db(fields=["status", "retry_at"])
+            return crawl.status not in crawl.RUNNABLE_STATES or crawl.retry_at == RETRY_AT_MAX
 
         def takeover_in_progress() -> bool:
             try:
@@ -388,6 +408,11 @@ def add(
     default="0",
     help="Recursively archive linked pages up to N hops away",
 )
+@click.option(
+    "--crawl-algorithm",
+    type=click.Choice(["auto", "urls-one-by-one", "urls-all-at-once"]),
+    help="Override CRAWL_ALGORITHM for this crawl. Auto uses urls-all-at-once.",
+)
 @click.option("--max-urls", type=int, default=None, help="Maximum URLs for this crawl; omitted uses configured defaults (0 = unlimited)")
 @click.option(
     "--crawl-max-size",
@@ -474,6 +499,8 @@ def main(**kwargs):
             only_new = False
         if only_new is not None:
             kwargs["config"] = {"ONLY_NEW": bool(only_new)}
+        if algorithm := kwargs.pop("crawl_algorithm", None):
+            kwargs.setdefault("config", {})["CRAWL_ALGORITHM"] = algorithm
         if extract:
             from archivebox.plugins.discovery import get_plugin_catalog
 

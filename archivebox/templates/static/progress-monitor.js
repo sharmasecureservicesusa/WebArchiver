@@ -33,13 +33,6 @@
         return (window.ARCHIVEBOX_API_KEY || '').trim();
     }
 
-    function buildApiUrl(path) {
-        const apiKey = getApiKey();
-        if (!apiKey) return path;
-        const sep = path.includes('?') ? '&' : '?';
-        return `${path}${sep}api_key=${encodeURIComponent(apiKey)}`;
-    }
-
     function buildApiHeaders() {
         const headers = { 'Content-Type': 'application/json' };
         const apiKey = getApiKey();
@@ -66,7 +59,7 @@
     function escapeAttr(value) {
         return escapeHtml(value).replace(/`/g, '&#96;');
     }
-    function stableSnapshotMedia(snapshot) {
+    function stableSnapshotMedia(snapshot, tabButton) {
         // The progress endpoint can briefly omit media URLs while ArchiveResult
         // rows settle. Keep displaying the last *loaded* image while probing
         // new URLs offscreen: an output URL may 404 until its capture finishes.
@@ -77,7 +70,7 @@
             media.favicon_next_probe = 0;
             media.favicon_retry_delay = 5000;
         }
-        if (snapshot.preview_url) {
+        if (!tabButton && snapshot.preview_url) {
             if (snapshot.preview_url !== media.preview_url) {
                 media.preview_url = snapshot.preview_url;
                 media.preview_next_probe = 0;
@@ -86,11 +79,12 @@
             media.preview_link = snapshot.preview_link || media.preview_link;
         }
         if (snapshotId) snapshotMedia.set(snapshotId, media);
-        probeSnapshotImage(media, 'favicon');
-        probeSnapshotImage(media, 'preview');
+        probeSnapshotImage(media, 'favicon', tabButton);
+        // A tab only needs its icon. The viewport owns screenshot loading.
+        if (!tabButton) probeSnapshotImage(media, 'preview');
         return media;
     }
-    function probeSnapshotImage(media, kind) {
+    function probeSnapshotImage(media, kind, tabButton) {
         const url = media[`${kind}_url`];
         if (!url || media[`${kind}_ready_url`] === url || media[`${kind}_probing`] === url || Date.now() < (media[`${kind}_next_probe`] || 0)) return;
         media[`${kind}_probing`] = url;
@@ -101,10 +95,22 @@
             media[`${kind}_ready_src`] = probe.src;
             media[`${kind}_probing`] = '';
             media[`${kind}_retry_delay`] = 5000;
+            if (tabButton?.isConnected) {
+                probe.alt = '';
+                tabButton.firstChild.replaceWith(probe);
+                const mirror = crawlTree.querySelector(`.crawl-tabs [data-target-id="${tabButton.dataset.targetId}"] .tab`);
+                if (mirror) mirror.firstChild.replaceWith(probe.cloneNode());
+            }
         };
         probe.onerror = function() {
             if (media[`${kind}_url`] !== url) return;
             media[`${kind}_probing`] = '';
+            // A host with no earlier capture has nothing to retry. The
+            // snapshot's own URL resets the probe as soon as it arrives.
+            if (kind === 'favicon' && probeUrl.searchParams.has('favicon')) {
+                media.favicon_next_probe = Infinity;
+                return;
+            }
             const delay = media[`${kind}_retry_delay`] || 5000;
             media[`${kind}_next_probe`] = Date.now() + delay;
             media[`${kind}_retry_delay`] = Math.min(delay * 2, 30000);
@@ -119,10 +125,12 @@
         if (current.nodeType !== next.nodeType) return false;
         if (current.nodeType !== Node.ELEMENT_NODE) return true;
         if (current.tagName !== next.tagName) return false;
-        for (const key of ['crawlId', 'snapshotId', 'hookKey', 'stableMedia']) {
+        for (const key of ['crawlId', 'snapshotId', 'targetId', 'hookKey', 'stableMedia']) {
             if ((current.dataset[key] || next.dataset[key]) && current.dataset[key] !== next.dataset[key]) return false;
         }
-        return (current.className || '').split(' ')[0] === (next.className || '').split(' ')[0];
+        // SVG icons expose className as an SVGAnimatedString. classList
+        // gives the same first token for HTML and SVG on every poll.
+        return current.classList[0] === next.classList[0];
     }
     function reconcileProgressNode(current, next) {
         if (current.nodeType === Node.TEXT_NODE) {
@@ -206,7 +214,7 @@
         if (!url) return '(no URL)';
         try {
             const u = new URL(url);
-            return u.hostname + u.pathname.substring(0, 30) + (u.pathname.length > 30 ? '...' : '');
+            return u.hostname.replace(/^www\./i, '') + (u.pathname === '/' ? '' : u.pathname);
         } catch {
             return String(url).substring(0, 50) + (String(url).length > 50 ? '...' : '');
         }
@@ -228,6 +236,25 @@
         const startedMs = Date.parse(startedAt || '');
         if (!Number.isFinite(startedMs)) return '';
         return formatDuration((serverNowMs() - startedMs) / 1000);
+    }
+
+    function renderStatusBadge(status = 'unknown') {
+        // The progress bar already indicates a running capture.
+        if (status === 'started') return '';
+        return `<span class="status-badge ${escapeAttr(status)}">${escapeHtml(status)}</span>`;
+    }
+
+    const relativeDate = new Intl.RelativeTimeFormat(undefined, {numeric: 'auto', style: 'short'});
+    const localDate = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'medium'});
+    const dateUnits = [
+        ['year', 365 * 86400], ['month', 30 * 86400], ['week', 7 * 86400],
+        ['day', 86400], ['hour', 3600], ['minute', 60], ['second', 1],
+    ];
+
+    function relativeCreatedAt(createdMs) {
+        const seconds = (createdMs - serverNowMs()) / 1000;
+        const [unit, size] = dateUnits.find(([, size]) => Math.abs(seconds) >= size) || dateUnits.at(-1);
+        return relativeDate.format(Math.trunc(seconds / size), unit);
     }
 
     function renderDurationBadge(startedAt) {
@@ -297,6 +324,10 @@
     }
 
     function updateDurationBadges() {
+        for (const date of crawlTree.querySelectorAll('time[data-created-ms]')) {
+            const text = relativeCreatedAt(Number(date.dataset.createdMs));
+            if (date.textContent !== text) date.textContent = text;
+        }
         document.querySelectorAll('#progress-monitor .duration-badge[data-started-at]').forEach((badge) => {
             const text = durationText(badge.dataset.startedAt);
             if (text) badge.textContent = text;
@@ -313,292 +344,372 @@
         });
     }
 
-    function activeScreencastTarget(data) {
+    function crawlJob(crawl) {
+        return crawl.domains ? ` Job: ${crawl.domains}` : ` #${crawl.id.slice(-8)}`;
+    }
+
+    function browserPlaceholder(data) {
         const hookText = (item) => `${item.plugin || ''} ${item.hook_name || ''} ${item.label || ''}`.toLowerCase();
         const isChromeTab = (item) => item.plugin === 'chrome' && hookText(item).includes('chrome tab');
-        let fallback = null;
         let waiting = null;
-        for (const crawl of data.active_crawls || []) {
-            for (const snapshot of crawl.active_snapshots || []) {
-                if (!Array.isArray(snapshot) && snapshot.screencast_url) {
-                    return {type: 'frame', crawl, snapshot};
-                }
+        for (const crawl of data.active_crawls) {
+            const setup = crawl.setup_plugins || [];
+            const ready = (item) => item.status === 'succeeded' && hookText(item).includes('chrome wait');
+            if (!setup.some(ready) && setup.some(item => item.status === 'started' && hookText(item).includes('chrome launch'))) {
+                return {crawl, title: 'Launching browser'};
             }
+            const snapshots = crawl.active_snapshots || [];
+            if (snapshots.some(snapshot => !snapshot.all_plugins?.some(ready)
+                && snapshot.all_plugins?.some(item => item.status === 'started' && isChromeTab(item)))) {
+                return {crawl, title: 'Opening browser tab'};
+            }
+            const snapshot = snapshots.find(row => row.status === 'started'
+                && row.all_plugins?.some(item => item.status === 'succeeded' && isChromeTab(item)));
+            if (snapshot) return {crawl, snapshot, title: 'Browser finished'};
+            // A bounded history may omit the launch hook between captures.
+            if (!crawl.started_snapshots) waiting ||= {crawl, title: 'Waiting for capture'};
         }
-        for (const crawl of data.active_crawls || []) {
-            if (fallback) continue;
-
-            const setupPlugins = crawl.setup_plugins || [];
-            const browserReady = setupPlugins.some((item) => (
-                item.status === 'succeeded' && hookText(item).includes('chrome wait')
-            ));
-            if (!browserReady && setupPlugins.some((item) => item.status === 'started' && hookText(item).includes('chrome launch'))) {
-                fallback = {
-                    type: 'placeholder',
-                    crawl,
-                    state: 'launching',
-                    icon: '▣',
-                    title: 'Launching browser',
-                    subtitle: 'Chrome is starting and publishing its CDP session.',
-                };
-                continue;
-            }
-            const openingSnapshot = (crawl.active_snapshots || []).find((snapshot) => {
-                if (Array.isArray(snapshot)) return false;
-                const plugins = snapshot.all_plugins || [];
-                const tabReady = plugins.some((item) => (
-                    item.status === 'succeeded' && hookText(item).includes('chrome wait')
-                ));
-                return !tabReady && plugins.some((item) => (
-                    item.status === 'started' && isChromeTab(item)
-                ));
-            });
-            if (openingSnapshot) {
-                fallback = {
-                    type: 'placeholder',
-                    crawl,
-                    snapshot: openingSnapshot,
-                    state: 'launching',
-                    icon: '▣',
-                    title: 'Opening browser tab',
-                    subtitle: 'The snapshot tab is being attached for capture.',
-                };
-                continue;
-            }
-            const finishedSnapshot = (crawl.active_snapshots || []).find((snapshot) => (
-                !Array.isArray(snapshot) && snapshot.status === 'started' &&
-                (snapshot.all_plugins || []).some((item) => item.status === 'succeeded' && isChromeTab(item))
-            ));
-            if (finishedSnapshot) {
-                fallback = {
-                    type: 'placeholder',
-                    crawl,
-                    snapshot: finishedSnapshot,
-                    state: 'finished',
-                    icon: '✓',
-                    title: 'Browser finished',
-                };
-                continue;
-            }
-            // Setup history is deliberately bounded by the API. Its missing
-            // launch hook cannot prove Chrome never ran, particularly between
-            // snapshots in a long crawl. Prefer an active browser over an idle
-            // crawl while retaining the explicit launch/finish states above.
-            if (!crawl.started_snapshots) {
-                waiting ||= {
-                    type: 'placeholder', crawl, state: 'not-launched', icon: '▯',
-                    title: 'Waiting for capture',
-                };
-            }
-        }
-        return fallback || ((data.active_crawls || []).some(crawl => crawl.started_snapshots) ? null : waiting);
+        return data.active_crawls.some(crawl => crawl.started_snapshots) ? null : waiting;
     }
 
-    function updateScreencastPanel(data) {
-        const hasWork = (data.active_crawls || []).length > 0 ||
-            (data.crawls_queued || 0) > 0 ||
-            (data.crawls_active || 0) > 0 ||
-            (data.snapshots_queued || 0) > 0 ||
-            (data.snapshots_active || 0) > 0;
-        // Only a live snapshot target (set below) keeps the frame timer running.
-        delete screencastPanel.dataset.desiredFrameKey;
-        let target = activeScreencastTarget(data);
-        if (!target) {
-            const currentFrame = screencastPanel.querySelector('.screencast-frame img');
-            if (
-                hasWork &&
-                screencastPanel.dataset.mode === 'frame' &&
-                currentFrame?.getAttribute('src') &&
-                currentFrame.complete &&
-                currentFrame.naturalWidth > 0
-            ) {
-                screencastPanel.classList.add('visible');
-                currentFrame.style.opacity = '1';
-                return;
-            }
-            if (!hasWork) {
-                screencastPanel.classList.remove('visible');
-                screencastPanel.dataset.mode = '';
-                screencastPanel.innerHTML = '';
-                return;
-            }
-            target = {
-                type: 'placeholder',
-                state: 'not-launched',
-                icon: '▯',
-                title: 'Waiting for browser',
-                subtitle: 'Live preview will appear whenever Chrome is active.',
-            };
+    const tabs = screencastPanel.querySelector('.tabs');
+    const picker = screencastPanel.querySelector('.open-preview select');
+    const refreshFrame = screencastPanel.querySelector('.refresh-frame');
+    const pauseSnapshot = screencastPanel.querySelector('.pause-snapshot');
+    const pausingSnapshots = new Set();
+    let openTabs = [];
+    const omnibox = screencastPanel.querySelector('.omnibox');
+    const viewport = screencastPanel.querySelector('.viewport');
+    const placeholder = viewport.querySelector('.screencast-placeholder');
+    const placeholderTitle = placeholder.querySelector('.screencast-placeholder-title');
+    let latestTree;
+    let expandedCrawl = 'auto';
+    let settingsCrawl = '';
+    let selectedTab;
+    let pinnedTab;
+    let frameKey = '';
+    let pendingFrame;
+    let followUntil = 0;
+    let lastTriedTab;
+    const followedLoads = new Map();
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+    function useScreenshots() {
+        // Prefer saved screenshots on busy collections as soon as available.
+        const rate = latestMetrics?.throughput?.successful;
+        return rate == null || rate >= 3600 / 30;
+    }
+
+    function canFollowTabs() {
+        return !pinnedTab && (!expandedCrawl || expandedCrawl === 'auto') && !reducedMotion.matches
+            && !screencastPanel.matches(':hover, :focus-within');
+    }
+
+    function showPlaceholder(title, finished = false) {
+        viewport.querySelector('img')?.remove();
+        placeholder.hidden = false;
+        placeholder.classList.toggle('finished', Boolean(finished));
+        placeholderTitle.textContent = title;
+    }
+
+    // An attached Chrome target can send valid JPEGs of its initial background
+    // (light or dark) for the whole network wait. Conversely a page can paint
+    // long before its load event. Check the first decoded surface only.
+    function hasPaint(image) {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 64;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(image, 0, 0, 64, 64);
+        const pixels = ctx.getImageData(0, 0, 64, 64).data;
+        // Canvas readback can vary by a few low bits even on a solid surface.
+        return pixels.some((value, i) => Math.abs(value - pixels[i % 4]) > 4);
+    }
+
+    async function loadScreencastFrame(tab = selectedTab, refresh = false) {
+        if (!selectedTab || pendingFrame || !detailsVisible() || !frameOnScreen || !monitor.isConnected) return;
+        // An open tab may spend its first seconds on about:blank. A busy
+        // collection still needs fresh frames until a screenshot replaces it.
+        const current = viewport.querySelector('img');
+        if (!refresh && tab.preview_url && current?.dataset.previewUrl === tab.preview_url) return;
+        const needsPaint = !placeholder.hidden || Boolean(current?.dataset.cover);
+        const first = needsPaint && !refresh && !pinnedTab;
+        const candidates = [tab];
+        if (first) {
+            candidates.push(...openTabs.filter(other => other.id !== tab.id &&
+                (!expandedCrawl || expandedCrawl === 'auto' || other.crawl_id === tab.crawl_id)));
+            // Give navigating tabs a chance before probing page covers.
+            candidates.sort((a, b) => Number(Boolean(a.cover_url)) - Number(Boolean(b.cover_url)));
         }
-        if (target.type === 'placeholder') {
-            const currentFrame = screencastPanel.querySelector('.screencast-frame img');
-            if (
-                screencastPanel.dataset.mode === 'frame' &&
-                currentFrame?.getAttribute('src') &&
-                currentFrame.complete &&
-                currentFrame.naturalWidth > 0
-            ) {
-                screencastPanel.classList.add('visible');
-                currentFrame.style.opacity = '1';
-                if (target.state === 'finished' && screencastPanel.dataset.currentFrameKey === `${target.crawl?.id || ''}|${target.snapshot.id}`) {
-                    screencastPanel.querySelector('.screencast-dot')?.classList.add('finished');
-                }
-                return;
+        // Decode one at a time and stop on first paint. A tab click or a new
+        // capture invalidates the outstanding request, even after A → B → A.
+        for (const candidate of candidates) {
+            // The first frames are often identical blank JPEGs for every
+            // tab. Try the worker's early cover once per attempt, then keep
+            // sampling the selected tab until the actual page paints.
+            const media = snapshotMedia.get(candidate.id);
+            const cover = !refresh && !placeholder.hidden && candidate.cover_url && media?.cover !== candidate.cover_url;
+            if (cover && media) media.cover = candidate.cover_url;
+            if (!cover && candidate.cover_url && candidate.id !== selectedTab.id) continue;
+            const source = cover ? candidate.cover_url : candidate.preview_url || candidate.screencast_url;
+            if (!source) continue;
+            const url = new URL(source, location.href);
+            if (!cover && (!candidate.preview_url || refresh)) url.searchParams.set('v', Date.now());
+            const image = new Image();
+            pendingFrame = image;
+            if (candidate.preview_url) image.dataset.previewUrl = candidate.preview_url;
+            image.fetchPriority = 'high';
+            if (cover) image.dataset.cover = 'true';
+            image.alt = cover ? 'Page cover' : candidate.preview_url ? 'Saved screenshot' : 'Live view of the selected server tab';
+            image.src = url.href;
+            const decoded = await image.decode().then(() => true, () => false);
+            if (pendingFrame !== image) return;
+            pendingFrame = null;
+            if (!detailsVisible() || !frameOnScreen || !monitor.isConnected) return;
+            if (!decoded) continue;
+            if ((needsPaint || candidate.id !== selectedTab.id) && candidate.screencast_url &&
+                url.origin === location.origin && !hasPaint(image)) continue;
+            if (candidate.id !== selectedTab.id) {
+                if (pinnedTab || (!first && !canFollowTabs())) return;
+                if (!openTabs.some(item => item.id === candidate.id && item.loaded_at === candidate.loaded_at)) continue;
+                updateScreencastPanel(latestTree, candidate.id, true);
             }
-            const crawlUrl = target.crawl?.id ? `/admin/crawls/crawl/${target.crawl.id}/change/` : '/admin/';
-            const finished = target.state === 'finished';
-            const targetUrl = finished && target.snapshot.view_url ? target.snapshot.view_url : crawlUrl;
-            const targetLabel = finished ? (target.snapshot.full_url || target.snapshot.url || '')
-                : target.crawl ? `Crawl #${target.crawl.id.slice(-8)}` : '';
-            const linkTitle = finished ? 'Open snapshot' : 'Open crawl admin';
-            const placeholderKey = [target.state, target.title, target.subtitle, targetUrl, targetLabel].join('|');
-            if (screencastPanel.dataset.mode === 'placeholder' && screencastPanel.dataset.key === placeholderKey) {
-                return;
-            }
-            screencastPanel.dataset.mode = 'placeholder';
-            screencastPanel.dataset.key = placeholderKey;
-            screencastPanel.classList.add('visible');
-            screencastPanel.innerHTML = `
-                <a class="screencast-frame" href="${escapeAttr(targetUrl)}" title="${linkTitle}">
-                    <span class="screencast-placeholder ${escapeAttr(target.state)}">
-                        <span class="screencast-placeholder-icon">${escapeHtml(target.icon)}</span>
-                        <span class="screencast-placeholder-title">${escapeHtml(target.title)}</span>
-                        ${target.subtitle ? `<span class="screencast-placeholder-subtitle">${escapeHtml(target.subtitle)}</span>` : ''}
-                    </span>
-                </a>
-                <a class="screencast-caption" href="${escapeAttr(targetUrl)}" title="${linkTitle}">
-                    <span class="screencast-dot ${escapeAttr(target.state)}"></span>
-                    <span class="screencast-text">
-                        <span class="screencast-title">${escapeHtml(target.title)}</span>
-                        <span class="screencast-url">${escapeHtml(targetLabel)}</span>
-                    </span>
-                </a>
-            `;
+            const previous = viewport.querySelector('img');
+            if (previous) previous.replaceWith(image);
+            else viewport.append(image);
+            placeholder.hidden = true;
+            if (candidate.loaded_at) followedLoads.set(candidate.id, candidate.loaded_at);
+            paintLivePreview(image);
             return;
         }
-        // Give the preview a layout box before the first image is requested;
-        // otherwise a panel below the visible tree could keep fetching frames.
-        screencastPanel.classList.add('visible');
-        if (!frameOnScreen) return;
-        screencastPanel.querySelector('.screencast-dot')?.classList.remove('finished');
-        const snapshot = target.snapshot;
-        const adminUrl = snapshot.admin_url || `/admin/core/snapshot/${snapshot.id || 'unknown'}/change/`;
-        const linkUrl = snapshot.screencast_link || snapshot.view_url || adminUrl;
-        const titleText = snapshot.title || formatUrl(snapshot.full_url || snapshot.url);
-        const urlText = snapshot.full_url || snapshot.url || '';
-        const newUrl = snapshot.screencast_url;
-        const snapshotKey = `${target.crawl?.id || ''}|${snapshot.id || ''}`;
-        screencastPanel.dataset.desiredFrameKey = snapshotKey;
-        screencastPanel.dataset.frameUrl = newUrl;
+        if (!placeholder.hidden) placeholderTitle.textContent = tab.preview_url ? 'Waiting for screenshot'
+            : tab.hook ? `Running ${tab.hook}…` : 'Loading page…';
+    }
 
-        if (screencastPanel.dataset.mode !== 'frame' && !screencastPanel.querySelector('.screencast-frame img')?.getAttribute('src')) {
-            if (screencastPanel.dataset.pendingFrameSrc) return;
-            screencastPanel.dataset.pendingFrameSrc = newUrl;
-            screencastPanel.dataset.pendingFrameKey = snapshotKey;
-            const firstFrame = new Image();
-            firstFrame.decoding = 'async';
-            firstFrame.onload = () => {
-                (firstFrame.decode ? firstFrame.decode() : Promise.resolve()).catch(() => {}).finally(() => {
-                    if (screencastPanel.dataset.pendingFrameSrc !== newUrl) return;
-                    delete screencastPanel.dataset.pendingFrameSrc;
-                    delete screencastPanel.dataset.pendingFrameKey;
-                    if (!detailsVisible() || !frameOnScreen || screencastPanel.dataset.desiredFrameKey !== snapshotKey) return;
-                    screencastPanel.dataset.mode = 'frame';
-                    screencastPanel.dataset.key = '';
-                    screencastPanel.dataset.currentFrameSrc = newUrl;
-                    screencastPanel.dataset.currentFrameKey = snapshotKey;
-                    screencastPanel.innerHTML = `
-                        <a class="screencast-frame" href="${escapeAttr(linkUrl)}" title="Open active snapshot">
-                            <img src="${escapeAttr(newUrl)}" alt="" decoding="async" loading="eager">
-                        </a>
-                        <a class="screencast-caption" href="${escapeAttr(adminUrl)}" title="Open snapshot admin">
-                            <span class="screencast-dot"></span>
-                            <span class="screencast-text">
-                                <span class="screencast-title">${escapeHtml(titleText)}</span>
-                                <span class="screencast-url">${escapeHtml(urlText)}</span>
-                            </span>
-                        </a>
-                    `;
-                    screencastPanel.classList.add('visible');
-                });
-            };
-            firstFrame.onerror = () => {
-                if (screencastPanel.dataset.pendingFrameSrc === newUrl) {
-                    delete screencastPanel.dataset.pendingFrameSrc;
-                    delete screencastPanel.dataset.pendingFrameKey;
+    // Reuse the already decoded frame while waiting for a saved preview.
+    // A second image URL here would double the selected tab's frame traffic.
+    function paintLivePreview(image) {
+        if (!image || !selectedTab) return;
+        const preview = crawlTree.querySelector(`[data-snapshot-id="${selectedTab.id}"] .snapshot-preview.placeholder`);
+        if (!preview) return;
+        let canvas = preview.querySelector('canvas');
+        if (!canvas) {
+            canvas = document.createElement('canvas');
+            canvas.width = 168;
+            canvas.height = 104;
+            preview.replaceChildren(canvas);
+        }
+        const scale = Math.max(canvas.width / image.naturalWidth, canvas.height / image.naturalHeight);
+        const width = image.naturalWidth * scale;
+        canvas.getContext('2d').drawImage(image, (canvas.width - width) / 2, 0, width, image.naturalHeight * scale);
+    }
+
+    function updateScreencastPanel(data, preferredId, decoded = false) {
+        const previews = data.screencasts || [];
+        const previous = selectedTab;
+        const hasWork = data.active_crawls.length || data.crawls_queued || data.crawls_active || data.snapshots_queued || data.snapshots_active;
+        screencastPanel.classList.toggle('visible', Boolean(hasWork));
+        tabs.parentElement.hidden = !previews.length;
+        // Reconcile by snapshot ID, not URL, PID or tab position. Different
+        // machines can be visiting the same address in different personas.
+        const buttons = new Map(Array.from(tabs.querySelectorAll('.tab'), button => [button.dataset.targetId, button]));
+        openTabs = [];
+        for (const tab of previews) {
+            let button = buttons.get(tab.id);
+            if (!button) {
+                button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'tab';
+                button.setAttribute('role', 'tab');
+                button.setAttribute('aria-controls', viewport.id);
+                button.dataset.targetId = tab.id;
+                button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="4"/><path d="M12 8h8.6M8.5 14l-4.3-7.5M15.5 14l-4.3 7.5"/></svg><span class="tab-title"></span>';
+                const group = document.createElement('div');
+                group.className = 'preview-tab';
+                group.setAttribute('role', 'presentation');
+                const close = document.createElement('button');
+                close.type = 'button';
+                close.className = 'close-preview';
+                close.title = 'Hide preview';
+                close.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg>';
+                group.append(button, close);
+                tabs.append(group);
+                picker.add(new Option('', tab.id));
+            }
+            buttons.delete(tab.id);
+            // A collapsed crawl has no card to load its archived icon.
+            // Share one probe with the card when the viewer expands it.
+            const favicon = stableSnapshotMedia(tab, button).favicon_ready_src;
+            if (favicon && button.firstChild.src !== favicon) {
+                const icon = new Image(14, 14);
+                icon.alt = '';
+                icon.src = favicon;
+                button.firstChild.replaceWith(icon);
+            }
+            // Collapsed rows skip the preview cache. Keep an early title we
+            // already received while this tab's crawl was expanded.
+            const title = tab.title === tab.url ? '' : tab.title;
+            const label = (title || button.lastChild.textContent || formatUrl(tab.url)).replace(/^www\./i, '');
+            if (button.lastChild.textContent !== label) {
+                button.lastChild.textContent = label;
+                button.nextElementSibling.setAttribute('aria-label', 'Hide preview for ' + label);
+                picker.querySelector(`option[value="${tab.id}"]`).textContent = label;
+            }
+            button.title = 'Crawl #' + tab.crawl_id.slice(-8) + '\n' + tab.url;
+            if (tab.id === preferredId) button.parentElement.hidden = false;
+            if (!button.parentElement.hidden) openTabs.push(tab);
+        }
+        for (const button of buttons.values()) {
+            followedLoads.delete(button.dataset.targetId);
+            picker.querySelector(`option[value="${button.dataset.targetId}"]`).remove();
+            button.parentElement.remove();
+        }
+        // Chrome attaches to about:blank before navigation. An open tab
+        // alone says nothing about which page has actually loaded.
+        const inCrawl = openTabs.filter(tab => tab.crawl_id === expandedCrawl);
+        const candidates = inCrawl.length ? inCrawl : openTabs;
+        const ready = candidates.reduce((latest, tab) => (tab.loaded_at || 0) > (latest?.loaded_at || 0) ? tab : latest, null);
+        const previousTab = candidates.find(tab => tab.id === previous?.id);
+        if (!openTabs.some(tab => tab.id === pinnedTab)) pinnedTab = null;
+        selectedTab = openTabs.find(tab => tab.id === (preferredId || pinnedTab))
+            || (placeholder.hidden && previousTab) || ready || previousTab || candidates[0];
+        refreshFrame.disabled = !(selectedTab?.screencast_url || selectedTab?.preview_url);
+        // Saved previews can outlive the capture, even while another tab is still running.
+        pauseSnapshot.disabled = !data.is_admin || selectedTab?.status !== 'started' || pausingSnapshots.has(selectedTab.id);
+        for (const button of tabs.querySelectorAll('.tab')) {
+            const active = button.dataset.targetId === selectedTab?.id;
+            button.setAttribute('aria-selected', String(active));
+            button.tabIndex = active ? 0 : -1;
+        }
+        if (selectedTab && selectedTab.id !== previous?.id) {
+            const active = tabs.querySelector('[aria-selected=true]').parentElement;
+            tabs.scrollLeft = active.offsetLeft - (tabs.clientWidth - active.offsetWidth) / 2;
+            // The preview can advance between polls. Mirror its selection
+            // without rebuilding the snapshot cards or resetting scrolling.
+            for (const tab of crawlTree.querySelectorAll('.crawl-tabs .tab')) {
+                tab.setAttribute('aria-selected', String(tab.parentNode.dataset.targetId === selectedTab.id));
+            }
+        }
+        // The cache buster changes every poll. Only switching the capture
+        // attempt should clear the decoded image and cancel an in-flight load.
+        const sourceKey = selectedTab?.screencast_url
+            ? new URL(selectedTab.screencast_url, location.href).searchParams.get('after') : selectedTab?.preview_url;
+        const nextKey = selectedTab ? selectedTab.id + ':' + sourceKey : '';
+        if (nextKey !== frameKey) {
+            frameKey = nextKey;
+            followUntil = performance.now() + 3000;
+            lastTriedTab = selectedTab?.id;
+            if (!decoded) {
+                pendingFrame?.removeAttribute('src');
+                pendingFrame = null;
+                // Keep the last live frame under the same URL while its saved
+                // screenshot is being transferred from the capture worker.
+                if (!selectedTab?.preview_url || selectedTab.id !== previous?.id) {
+                    showPlaceholder(selectedTab && !selectedTab.screencast_url ? 'Waiting for screenshot' : 'Connecting…');
                 }
-            };
-            firstFrame.src = newUrl;
+                if (selectedTab) loadScreencastFrame();
+            }
+        } else if (selectedTab && !selectedTab.preview_url) {
+            // Don't wait for the next frame timer when another worker starts
+            // painting while the selected tab is still preparing.
+            const painting = candidates.find(tab => !tab.cover_url);
+            if (painting && !pinnedTab && (!placeholder.hidden || viewport.querySelector('img[data-cover]'))) {
+                loadScreencastFrame(painting);
+            } else if ((selectedTab.loaded_at && !previous?.loaded_at) || (previous?.cover_url && !selectedTab.cover_url)) {
+                loadScreencastFrame();
+            }
+        }
+        if (!hasWork) return;
+        if (selectedTab) {
+            viewport.href = selectedTab.screencast_link;
+            viewport.title = 'Open active snapshot';
+            omnibox.textContent = selectedTab.url;
+            omnibox.href = data.is_admin && monitor.dataset.progressScope !== 'snapshot'
+                ? '/admin/core/snapshot/' + selectedTab.id + '/change/' : viewport.href;
+            omnibox.title = selectedTab.url;
             return;
         }
-
-        if (screencastPanel.dataset.mode !== 'frame') {
-            screencastPanel.dataset.mode = 'frame';
-            screencastPanel.dataset.key = '';
-            screencastPanel.innerHTML = `
-                <a class="screencast-frame" href="" title="Open active snapshot">
-                    <img src="" alt="" decoding="async" loading="eager">
-                </a>
-                <a class="screencast-caption" href="" title="Open snapshot admin">
-                    <span class="screencast-dot"></span>
-                    <span class="screencast-text">
-                        <span class="screencast-title"></span>
-                        <span class="screencast-url"></span>
-                    </span>
-                </a>
-            `;
+        const target = previews.length ? {title: 'Open a live tab with +'} : browserPlaceholder(data);
+        const finished = target?.snapshot;
+        const crawl = target?.crawl;
+        const url = finished ? target.snapshot.view_url : crawl ? '/admin/crawls/crawl/' + crawl.id + '/change/' : '';
+        if (url) viewport.href = omnibox.href = url;
+        else {
+            viewport.removeAttribute('href');
+            omnibox.removeAttribute('href');
         }
-        const frameLink = screencastPanel.querySelector('.screencast-frame');
-        const captionLink = screencastPanel.querySelector('.screencast-caption');
-        const img = screencastPanel.querySelector('.screencast-frame img');
-        const titleEl = screencastPanel.querySelector('.screencast-title');
-        const urlEl = screencastPanel.querySelector('.screencast-url');
-        frameLink.href = linkUrl;
-        captionLink.href = adminUrl;
-        titleEl.textContent = titleText;
-        urlEl.textContent = urlText;
-        if (img.getAttribute('src')) {
-            img.style.opacity = '1';
-            screencastPanel.classList.add('visible');
-        }
-        if (screencastPanel.dataset.currentFrameKey !== snapshotKey) loadScreencastFrame(newUrl, snapshotKey);
+        viewport.title = omnibox.title = finished ? 'Open snapshot' : crawl ? 'Open crawl admin' : '';
+        omnibox.textContent = finished ? target.snapshot.full_url || target.snapshot.url
+            : crawl ? 'Crawl' + crawlJob(crawl) : 'Waiting for browser';
+        showPlaceholder(target?.title || 'Waiting for browser', finished);
     }
 
-    // Swap in the next frame only once it has decoded, so the panel never flashes.
-    function loadScreencastFrame(newUrl, snapshotKey) {
-        if (screencastPanel.dataset.currentFrameSrc === newUrl || screencastPanel.dataset.pendingFrameSrc) return;
-        screencastPanel.dataset.pendingFrameSrc = newUrl;
-        screencastPanel.dataset.pendingFrameKey = snapshotKey;
-        const nextFrame = new Image();
-        nextFrame.decoding = 'async';
-        nextFrame.onload = () => {
-            (nextFrame.decode ? nextFrame.decode() : Promise.resolve()).catch(() => {}).finally(() => {
-                if (screencastPanel.dataset.pendingFrameSrc !== newUrl) return;
-                delete screencastPanel.dataset.pendingFrameSrc;
-                delete screencastPanel.dataset.pendingFrameKey;
-                if (!detailsVisible() || !frameOnScreen || screencastPanel.dataset.desiredFrameKey !== snapshotKey) return;
-                const currentImg = screencastPanel.querySelector('.screencast-frame img');
-                if (!currentImg) return;
-                nextFrame.alt = '';
-                nextFrame.loading = 'eager';
-                nextFrame.style.opacity = '1';
-                currentImg.replaceWith(nextFrame);
-                screencastPanel.dataset.currentFrameSrc = newUrl;
-                screencastPanel.dataset.currentFrameKey = snapshotKey;
-                screencastPanel.classList.add('visible');
-            });
-        };
-        nextFrame.onerror = () => {
-            if (screencastPanel.dataset.pendingFrameSrc === newUrl) {
-                delete screencastPanel.dataset.pendingFrameSrc;
-                delete screencastPanel.dataset.pendingFrameKey;
-                if (!screencastPanel.querySelector('.screencast-frame img')?.getAttribute('src')) {
-                    screencastPanel.classList.remove('visible');
-                }
-            }
-        };
-        nextFrame.src = newUrl;
+    function selectCrawl(id, tabId, fromTree = false) {
+        if (focusSnapshot !== tabId) focusSnapshot = '';
+        pinnedTab = tabId;
+        const changed = id !== expandedCrawl;
+        expandedCrawl = id;
+        updateScreencastPanel(latestTree, tabId);
+        if (changed) {
+            settingsCrawl = '';
+            expandedSnapshotBucket = '';
+            expansionFocus = null;
+        }
+        if (changed || fromTree) renderTree(latestTree);
+        if (changed) fetchProgress();
+        // Keep the clicked row in place. Only the browser needs to scroll
+        // the tree to a different crawl when selection starts on the right.
+        if (tabId && !fromTree) {
+            const card = crawlTree.querySelector('[data-crawl-id="' + id + '"]');
+            if (card) treeContainer.scrollTop += card.getBoundingClientRect().top - treeContainer.getBoundingClientRect().top;
+        }
     }
+
+    // Pin the request to the displayed snapshot. The viewer can switch tabs
+    // while the PATCH is in flight, including between two visits to the same URL.
+    pauseSnapshot.addEventListener('click', () => {
+        if (pauseSnapshot.disabled || !selectedTab) return;
+        const id = selectedTab.id;
+        pausingSnapshots.add(id);
+        pauseSnapshot.disabled = true;
+        patchProgressItem(`/api/v1/core/snapshot/${id}`, 'pause', null, 'Pause snapshot')
+            .finally(() => pausingSnapshots.delete(id));
+    });
+
+    // These controls only change the viewer. The capture worker owns the
+    // real Chrome session, including its current page and navigation history.
+    picker.addEventListener('change', () => {
+        const tab = latestTree.screencasts?.find(item => item.id === picker.value);
+        picker.selectedIndex = 0;
+        if (tab) selectCrawl(tab.crawl_id, tab.id);
+    });
+    refreshFrame.addEventListener('click', () => loadScreencastFrame(selectedTab, true));
+    tabs.addEventListener('click', event => {
+        const close = event.target.closest('.close-preview');
+        if (close) {
+            close.parentElement.hidden = true;
+            if (close.previousElementSibling.dataset.targetId === selectedTab?.id) {
+                const index = openTabs.indexOf(selectedTab);
+                const adjacent = openTabs[index + 1] || openTabs[index - 1];
+                selectCrawl(adjacent?.crawl_id || '', adjacent?.id);
+            } else updateScreencastPanel(latestTree);
+            return;
+        }
+        const button = event.target.closest('[role=tab]');
+        if (!button) return;
+        const tab = latestTree.screencasts.find(item => item.id === button.dataset.targetId);
+        if (tab) selectCrawl(tab.crawl_id, tab.id);
+    });
+    tabs.addEventListener('keydown', event => {
+        const visible = Array.from(tabs.querySelectorAll('.preview-tab:not([hidden]) .tab'));
+        const index = visible.indexOf(event.target);
+        if (index < 0) return;
+        const count = visible.length;
+        const next = {ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count, Home: 0, End: count - 1}[event.key];
+        if (next == null) return;
+        event.preventDefault();
+        visible[next].focus({preventScroll: true});
+        visible[next].click();
+    });
 
     function renderExtractor(extractor, hookKey) {
         const status = extractor.status || 'queued';
@@ -616,6 +727,7 @@
         const baseTitle = (extractor.output_path
             ? `${extractor.plugin || 'output'}: ${extractor.output_path}`
             : `${extractor.plugin || 'hook'}${extractor.hook_name ? `: ${extractor.hook_name}` : ''}`)
+            + (extractor.navigation_error ? `\nPage load failed · ${extractor.navigation_error}` : '')
             + (status === 'started' && extractor.pid ? `\npid ${extractor.pid}` : '');
         const startedMs = status === 'started' ? Date.parse(extractor.started_at || '') : NaN;
         const running = Number.isFinite(startedMs);
@@ -628,26 +740,43 @@
 
         // Always an <a> (a plain one without href) so a hook's node is never
         // swapped for another element when its output link appears.
-        return `<a class="extractor-badge ${status}${background ? ' bg' : ''}" data-hook-key="${escapeAttr(hookKey)}"${hrefAttr} title="${escapeAttr(title)}"${timingAttrs}><span class="badge-icon">${icon}</span><span class="badge-label">${escapeHtml(extractor.label || extractor.plugin || 'unknown')}</span><span class="badge-time">${timed ? hookCellTime(seconds, running) : ''}</span><span class="badge-bar"></span></a>`;
+        return `<a class="extractor-badge ${status}${extractor.dependent ? ' dependent' : ''}${background ? ' bg' : ''}" data-hook-key="${escapeAttr(hookKey)}"${hrefAttr} title="${escapeAttr(title)}"${timingAttrs}><span class="badge-icon">${icon}</span><span class="badge-label">${escapeHtml(extractor.label || extractor.plugin || 'unknown')}</span><span class="badge-time">${timed ? hookCellTime(seconds, running) : ''}</span><span class="badge-bar"></span></a>`;
     }
 
     function renderExtractorList(scopeId, extractors) {
         return `<div class="extractor-list" data-hook-scope="${escapeAttr(scopeId)}">${orderedHooks(scopeId, extractors).map(({extractor, key}) => renderExtractor(extractor, key)).join('')}</div>`;
     }
 
-    function renderSnapshot(snapshot, crawlId) {
+    let expandedSnapshot = '';
+    let focusSnapshot = '';
+    function rateLimitLabel(until) {
+        const seconds = Math.ceil((until - serverNowMs()) / 1000);
+        if (seconds <= 0) return 'queued';
+        const [unit, suffix] = seconds >= 86400 ? [86400, 'd'] : seconds >= 3600 ? [3600, 'h'] : seconds >= 60 ? [60, 'm'] : [1, 's'];
+        return `[rate limited: ~${Math.round(seconds / unit)}${suffix}]`;
+    }
+
+    // Both views share the server clock and existing tick. Never poll for an ETA.
+    function updateRateLimitBadges() {
+        document.querySelectorAll('[data-rate-limited-until]').forEach(badge => {
+            const label = rateLimitLabel(badge.dataset.rateLimitedUntil);
+            if (label === 'queued') badge.removeAttribute('data-rate-limited-until');
+            if (badge.textContent !== label) badge.textContent = label;
+        });
+    }
+
+    function renderSnapshot(snapshot) {
         if (Array.isArray(snapshot)) {
             snapshot = {
                 id: snapshot[0],
                 url: snapshot[1],
                 title: snapshot[2],
                 status: snapshot[3] || 'queued',
+                rate_limited_until: snapshot[4],
             };
         }
-        const statusIcon = snapshot.status === 'started' ? '▤' : '▢';
+        const statusIcon = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>';
         const adminUrl = snapshot.admin_url || `/admin/core/snapshot/${snapshot.id || 'unknown'}/change/`;
-        // Started captures can be cancelled too: sealing them makes the
-        // runner's next lease renewal fail and stop that capture.
         const canCancel = snapshot.status === 'queued' || snapshot.status === 'started';
         const cancelBtn = canCancel
             ? `<button class="cancel-item-btn" data-cancel-type="snapshot" data-snapshot-id="${snapshot.id}" data-label="✕" title="Cancel snapshot">✕</button>`
@@ -665,14 +794,17 @@
             const queuedUrl = snapshot.full_url || snapshot.url || '(no URL)';
             const queuedTooltip = (snapshot.title && snapshot.title !== queuedUrl ? `${snapshot.title}\n${queuedUrl}` : queuedUrl)
                 + (isInterruptedWaiting ? '\nInterrupted: will be captured again from scratch when its crawl runs' : '');
-            const queuedBadge = isInterruptedWaiting ? 'interrupted' : 'queued';
+            const until = snapshot.rate_limited_until;
+            const queuedBadge = until > serverNowMs()
+                ? `<span data-rate-limited-until="${Number(until)}">${rateLimitLabel(until)}</span>`
+                : renderStatusBadge(isInterruptedWaiting ? 'interrupted' : 'queued');
             return `
             <div class="snapshot-item queued-compact" data-snapshot-id="${escapeAttr(snapshot.id || '')}">
                 <div class="snapshot-header">
                     <a class="snapshot-header-link" href="${adminUrl}" title="${escapeAttr(queuedTooltip)}">
                         <span class="snapshot-queued-icon"></span>
                         <span class="snapshot-queued-label">${escapeHtml(queuedUrl)}</span>
-                        <span class="status-badge ${queuedBadge}">${queuedBadge}</span>
+                        ${queuedBadge}
                     </a>
                     ${cancelBtn}
                 </div>
@@ -681,8 +813,33 @@
         }
         const snapshotPidHtml = snapshot.worker_pid ? `<span class="pid-label compact">pid ${snapshot.worker_pid}</span>` : '';
         const snapshotDurationHtml = renderDurationBadge(snapshot.started);
-        const titleText = snapshot.title || formatUrl(snapshot.full_url || snapshot.url);
         const urlText = snapshot.full_url || snapshot.url || '';
+        const titleText = snapshot.title || urlText;
+        // Keep rows compact even as the last siblings finish. Only build the
+        // hook grid and load preview images for a snapshot the viewer opened.
+        const collapsible = monitor.dataset.progressScope !== 'snapshot' && (snapshot.status === 'started' || snapshot.all_plugins?.length > 0);
+        if (collapsible && expandedSnapshot !== snapshot.id) {
+            const hooks = snapshot.all_plugins || [];
+            const running = hooks.filter(h => h.status === 'started');
+            const foreground = running.find(h => !h.hook_name?.includes('.bg'));
+            const work = foreground || running.find(h => !h.hook_name?.includes('.daemon')) || running[0];
+            const stage = snapshot.navigation_error || work?.label || work?.plugin ||
+                (snapshot.worker_state === 'running' ? 'Running' : 'Waiting');
+            const settled = hooks.filter(h => ['succeeded', 'failed', 'skipped', 'noresults'].includes(h.status)).length;
+            const total = snapshot.total_plugins || 0;
+            const detail = running.map(h => h.label || h.plugin).join(', ') || stage;
+            const toggle = `<button type="button" class="snapshot-toggle" aria-expanded="false" title="${escapeAttr(urlText + '\n' + detail)}">
+                <span class="snapshot-title">${escapeHtml(urlText.replace(/^https?:\/\//, ''))}</span>
+                ${snapshot.depth ? `<span>Depth ${snapshot.depth}</span>` : ''}
+                <span class="snapshot-stage ${snapshot.navigation_error ? 'error' : work ? 'running' : ''}">${escapeHtml(stage)}</span>
+                <span class="hook-counts"><span title="Succeeded">✓ ${snapshot.completed_plugins || 0}</span>${snapshot.failed_plugins ? `<span class="error" title="Failed">✕ ${snapshot.failed_plugins}</span>` : ''}</span>
+                <span class="hook-progress" title="Finished hooks">${settled}/${total || '…'}</span>
+                <span class="progress-bar-container"><span class="progress-bar snapshot" style="width:${snapshot.progress || 0}%"></span></span>
+            </button>`;
+            return `<div class="snapshot-item" data-snapshot-id="${escapeAttr(snapshot.id)}">
+                <div class="snapshot-header parallel">${toggle}${snapshotDurationHtml || '<span class="duration-badge"></span>'}${cancelBtn}</div>
+            </div>`;
+        }
         const media = stableSnapshotMedia(snapshot);
         const faviconHtml = media.favicon_ready_src
             ? `<img class="snapshot-favicon" data-stable-media="favicon" data-media-url="${escapeAttr(media.favicon_ready_url)}" src="${escapeAttr(media.favicon_ready_src)}" alt="" decoding="async" loading="lazy" onload="this.dataset.loaded='1'" onerror="failedProgressImage(this)">`
@@ -691,7 +848,7 @@
         const previewMediaUrl = media.preview_ready_src ? media.preview_ready_url : media.favicon_ready_url;
         const previewHtml = previewSrc
             ? `<a class="snapshot-preview" data-stable-media="preview" data-media-url="${escapeAttr(previewMediaUrl)}" href="${escapeAttr(media.preview_link || snapshot.view_url || adminUrl)}" title="Open snapshot output"><img src="${escapeAttr(previewSrc)}" alt="" decoding="async" loading="lazy" onload="this.dataset.loaded='1'" onerror="failedProgressImage(this)"><span class="snapshot-preview-loading">▤</span></a>`
-            : `<a class="snapshot-preview placeholder" href="${escapeAttr(snapshot.view_url || adminUrl)}" title="Open snapshot"><span>${statusIcon}</span></a>`;
+            : `<a class="snapshot-preview placeholder" data-stable-media="placeholder" href="${escapeAttr(snapshot.view_url || adminUrl)}" title="Open snapshot">${statusIcon}</a>`;
 
         let extractorHtml = '';
         if (snapshot.all_plugins && snapshot.all_plugins.length > 0) {
@@ -708,7 +865,7 @@
         const isInterrupted = snapshot.worker_state === 'interrupted';
         const snapshotBadge = isInterrupted ? 'interrupted' : (snapshot.status || 'unknown');
         const snapshotMeta = isInterrupted
-            ? '<span style="color:#d29922">Interrupted, waiting to be captured again from scratch</span>'
+            ? '<span style="color:#885108">Interrupted, waiting to be captured again from scratch</span>'
             : (snapshot.total_plugins || 0) > 0
             ? processOnly
                 ? runningProcessCount > 0
@@ -717,34 +874,35 @@
                         ? `${failedProcessCount} setup hook${failedProcessCount === 1 ? '' : 's'} failed`
                         : `${snapshot.completed_plugins || 0}/${snapshot.total_plugins || 0} setup hooks`
                 : hasProcessEntries
-                    ? `${snapshot.completed_plugins || 0}/${snapshot.total_plugins || 0} tasks${(snapshot.failed_plugins || 0) > 0 ? ` <span style="color:#f85149">(${snapshot.failed_plugins} failed)</span>` : ''}${runningProcessCount > 0 ? ` <span style="color:#d29922">(${runningProcessCount} hooks running)</span>` : ''}`
-                    : `${snapshot.completed_plugins || 0}/${snapshot.total_plugins || 0} extractors${(snapshot.failed_plugins || 0) > 0 ? ` <span style="color:#f85149">(${snapshot.failed_plugins} failed)</span>` : ''}`
+                    ? `${snapshot.completed_plugins || 0}/${snapshot.total_plugins || 0} tasks${(snapshot.failed_plugins || 0) > 0 ? ` <span style="color:#b4232a">(${snapshot.failed_plugins} failed)</span>` : ''}${runningProcessCount > 0 ? ` <span style="color:#885108">(${runningProcessCount} hooks running)</span>` : ''}`
+                    : `${snapshot.completed_plugins || 0}/${snapshot.total_plugins || 0} extractors${(snapshot.failed_plugins || 0) > 0 ? ` <span style="color:#b4232a">(${snapshot.failed_plugins} failed)</span>` : ''}`
             : snapshot.worker_state === 'crashed'
-                ? '<span style="color:#f85149">Worker stopped before extractors started</span>'
+                ? '<span style="color:#b4232a">Worker stopped before extractors started</span>'
                 : snapshot.worker_state === 'stalled'
-                    ? '<span style="color:#d29922">Waiting for runner to resume</span>'
+                    ? '<span style="color:#885108">Waiting for runner to resume</span>'
                     : snapshot.worker_state === 'cancelled'
-                        ? '<span style="color:#8b949e">Cancelled before completion</span>'
+                        ? '<span style="color:#526171">Cancelled before completion</span>'
                         : 'Waiting for extractors...';
 
         return `
-            <div class="snapshot-item" data-snapshot-id="${escapeAttr(snapshot.id || '')}">
+            <div class="snapshot-item" data-snapshot-id="${escapeAttr(snapshot.id || '')}" data-status="${escapeAttr(snapshotBadge)}">
                 <div class="snapshot-header">
+                    ${collapsible ? `<button type="button" class="snapshot-toggle" aria-expanded="true" aria-label="Collapse hooks"></button>` : ''}
                     ${previewHtml}
                     <a class="snapshot-header-link" href="${adminUrl}">
                         <div class="snapshot-info">
                             <div class="snapshot-title-line">
                                 ${faviconHtml}
-                                <span class="snapshot-title">${escapeHtml(titleText)}</span>
+                                <span class="snapshot-title ${titleText === urlText ? 'snapshot-url' : ''}" title="${escapeAttr(titleText)}">${escapeHtml(titleText)}</span>
+                                ${snapshotPidHtml}
+                                ${snapshotDurationHtml}
                             </div>
-                            <div class="snapshot-url">${escapeHtml(urlText)}</div>
-                            <div class="snapshot-meta">
-                                ${snapshotMeta}
+                            ${titleText !== urlText ? `<div class="snapshot-url">${escapeHtml(urlText)}</div>` : ''}
+                            <div class="snapshot-meta${snapshot.total_plugins > 0 ? ' extractor-count' : ''}">
+                                ${snapshot.navigation_error && !isInterrupted ? `<strong>Page load failed · ${escapeHtml(snapshot.navigation_error)}</strong> · ` : ''}${snapshotMeta}
                             </div>
                         </div>
-                        ${snapshotPidHtml}
-                        ${snapshotDurationHtml}
-                        <span class="status-badge ${snapshotBadge}">${snapshotBadge}</span>
+                        ${renderStatusBadge(snapshotBadge)}
                     </a>
                     ${cancelBtn}
                 </div>
@@ -759,91 +917,94 @@
         `;
     }
 
-    function renderCrawl(crawl) {
+    function crawlAction(crawl) {
+        const paused = crawl.status === 'paused' || crawl.is_paused;
+        const action = paused ? 'resume' : crawl.status === 'started' ? 'pause' : 'start';
+        const icon = action === 'pause' ? 'Ⅱ' : '▶';
+        const title = paused ? 'Resume crawl' : action === 'pause' ? 'Pause crawl'
+            : crawl.has_started ? 'Resume crawl now' : 'Start crawl now';
+        return `<button type="button" class="crawl-action-btn pause-item-btn" data-crawl-action="${action}" data-crawl-id="${crawl.id}"
+            data-label="${icon}" title="${title}" aria-label="${escapeAttr(title + crawlJob(crawl))}">${icon}</button>`;
+    }
+
+    function renderCrawl(crawl, crawlTabs) {
+        const expanded = expandedCrawl === 'auto' ? !crawl.collapsed : expandedCrawl === crawl.id;
         const adminUrl = `/admin/crawls/crawl/${crawl.id || 'unknown'}/change/`;
         const adminFieldUrl = (fieldName) => `${adminUrl}#id_${fieldName}`;
-        const crawlBadge = (className, label, value, href, title) => {
+        const crawlBadge = (icon, value, href, title, style = '') => {
             const tag = href ? 'a' : 'span';
             const hrefAttr = href ? ` href="${escapeAttr(href)}"` : '';
-            const titleAttr = title ? ` title="${escapeAttr(title)}"` : '';
-            return `<${tag} class="crawl-badge ${className}"${hrefAttr}${titleAttr}><strong>${escapeHtml(label)}</strong>${escapeHtml(value)}</${tag}>`;
+            return `<${tag} class="crawl-badge ${style}"${hrefAttr} title="${escapeAttr(title)}" aria-label="${escapeAttr(title + ': ' + value)}">
+                <svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg><span>${escapeHtml(value)}</span></${tag}>`;
         };
         const crawlId = (crawl.id || 'unknown').toString();
         const crawlShortId = crawlId === 'unknown' ? 'unknown' : crawlId.slice(-8);
-        const startedDate = crawl.started ? crawl.started.slice(0, 10) : 'unknown date';
+        // Crawl headers use the submission date, including time spent queued.
+        // Snapshot and hook timers below measure actual execution durations.
+        const createdMs = Date.parse(crawl.started);
+        const createdDate = Number.isFinite(createdMs) ? localDate.format(createdMs) : '';
+        const createdHtml = createdDate
+            ? `<time class="duration-badge" datetime="${escapeAttr(crawl.started)}" data-created-ms="${createdMs}" title="${escapeAttr(createdDate)}">${escapeHtml(relativeCreatedAt(createdMs))}</time>`
+            : '';
         const canCancel = crawl.status === 'queued' || crawl.status === 'started' || crawl.status === 'paused';
-        const canPause = (crawl.status === 'queued' || crawl.status === 'started') && !crawl.is_paused;
-        const canResume = crawl.status === 'paused' || crawl.is_paused;
-        const pauseBtn = canPause
-            ? `<button class="crawl-action-btn pause-item-btn" data-crawl-action="pause" data-crawl-id="${crawl.id}" data-label="Ⅱ" title="Pause crawl">Ⅱ</button>`
-            : canResume
-                ? `<button class="crawl-action-btn pause-item-btn" data-crawl-action="resume" data-crawl-id="${crawl.id}" data-label="▶" title="Resume crawl">▶</button>`
-                : '';
         const cancelBtn = canCancel
             ? `<button class="cancel-item-btn" data-cancel-type="crawl" data-crawl-id="${crawl.id}" data-label="✕" title="Cancel crawl">✕</button>`
             : '';
-        const crawlPidHtml = crawl.worker_pid ? `<span class="pid-label compact">pid ${crawl.worker_pid}</span>` : '';
-        const crawlDurationHtml = renderDurationBadge(crawl.started);
+        const actions = canCancel ? crawlAction(crawl) + cancelBtn : '';
+        const queued = crawl.status === 'queued';
+        const status = queued && crawl.rate_limited_until > serverNowMs()
+            ? `<span class="status-badge queued" data-rate-limited-until="${Number(crawl.rate_limited_until)}">${rateLimitLabel(crawl.rate_limited_until)}</span>`
+            : queued && 'has_started' in crawl
+                ? `<span class="status-badge queued">Queued · ${crawl.has_started ? 'Resume' : 'New'}</span>`
+                : renderStatusBadge(crawl.is_paused ? 'paused' : crawl.status);
+        const job = crawlJob(crawl);
+        const source = crawl.source ? ` (from ${crawl.source})` : '';
+        const name = escapeAttr('Crawl' + job + source);
+        const toggle = `<button type="button" class="crawl-toggle" aria-expanded="${expanded}" aria-label="${expanded ? 'Collapse' : 'Expand'} ${name}"></button>`;
+
 
         let snapshotsHtml = '';
-        if (crawl.active_snapshots && crawl.active_snapshots.length > 0) {
-            snapshotsHtml = crawl.active_snapshots.map(s => renderSnapshot(s, crawl.id)).join('');
+        if (expanded && crawl.active_snapshots && crawl.active_snapshots.length > 0) {
+            snapshotsHtml = crawl.active_snapshots.map(renderSnapshot).join('');
         }
         const queuedSnapshotsNote = renderOverflowNotes(crawl.hidden_snapshots, 'snapshot', crawlId);
         let setupHtml = '';
-        if (crawl.setup_plugins && crawl.setup_plugins.length > 0) {
+        if (expanded && crawl.setup_plugins && crawl.setup_plugins.length > 0) {
             setupHtml = `
-                <div class="snapshot-item">
-                    <div class="snapshot-header">
-                        <div class="snapshot-header-link">
-                            <span class="snapshot-icon">&#9881;</span>
-                            <div class="snapshot-info">
-                                <div class="snapshot-url">Crawl Setup</div>
-                            </div>
-                        </div>
-                    </div>
+                <div class="snapshot-item crawl-setup">
+                    <span>
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 6l4 4 4-4a6 6 0 0 1-8 7l-8 8a2 2 0 0 1-3-3l8-8a6 6 0 0 1 7-8z"/></svg>
+                        Crawl Setup
+                    </span>
                     ${renderExtractorList(`setup-${crawl.id}`, crawl.setup_plugins)}
                 </div>
             `;
         }
 
-        // Show warning if crawl is stuck (queued but can't start)
+        // Before the runner creates snapshot rows, show the seed in the
+        // same space as a queued URL. The header already shows its status.
         let warningHtml = '';
         if (crawl.status === 'queued' && !crawl.can_start) {
+            warningHtml = `<div class="runner-message"><a href="${escapeAttr(adminUrl)}">Add URLs to start this crawl</a></div>`;
+        } else if (crawl.status === 'queued' && !crawl.is_paused) {
+            const seed = !crawl.total_snapshots && crawl.urls_preview;
+            const retry = crawl.retry_at_future ? `Retry in ${crawl.seconds_until_retry || 0}s` : '';
+            if (seed || retry) {
+                warningHtml = `<div class="crawl-queued">
+                    ${seed ? `<span class="snapshot-queued-icon"></span><a class="snapshot-queued-label" href="${escapeAttr(adminUrl)}">${escapeHtml(seed)}</a>` : ''}
+                    ${retry}
+                </div>`;
+            }
+        } else if (crawl.needs_runner && monitor.dataset.progressScope !== 'snapshot') {
             warningHtml = `
-                <div style="padding: 8px 14px; background: rgba(248, 81, 73, 0.1); border-top: 1px solid #f85149; color: #f85149; font-size: 11px;">
-                    Crawl cannot start: ${crawl.urls_preview ? 'unknown error' : 'no URLs'}
-                </div>
-            `;
-        } else if (crawl.is_paused) {
-            warningHtml = `
-                <div style="padding: 8px 14px; background: rgba(210, 153, 34, 0.1); border-top: 1px solid #d29922; color: #d29922; font-size: 11px;">
-                    Crawl is paused. Resume it to continue processing queued snapshots.
-                </div>
-            `;
-        } else if (crawl.status === 'queued' && crawl.retry_at_future) {
-            // Queued but retry_at is in future (was claimed by worker, will retry)
-            warningHtml = `
-                <div style="padding: 8px 14px; background: rgba(88, 166, 255, 0.1); border-top: 1px solid #58a6ff; color: #58a6ff; font-size: 11px;">
-                    Trying in ${crawl.seconds_until_retry || 0}s...${crawl.urls_preview ? ` (${escapeHtml(crawl.urls_preview)})` : ''}
-                </div>
-            `;
-        } else if (crawl.status === 'queued' && crawl.total_snapshots === 0) {
-            // Queued and waiting to be picked up by worker
-            warningHtml = `
-                <div style="padding: 8px 14px; background: rgba(210, 153, 34, 0.1); border-top: 1px solid #d29922; color: #d29922; font-size: 11px;">
-                    Waiting for the runner to pick up...${crawl.urls_preview ? ` (${escapeHtml(crawl.urls_preview)})` : ''}
-                </div>
-            `;
-        } else if (crawl.status === 'started' && crawl.worker_state === 'crashed') {
-            warningHtml = `
-                <div style="padding: 8px 14px; background: rgba(248, 81, 73, 0.1); border-top: 1px solid #f85149; color: #f85149; font-size: 11px;">
-                    Runner stopped with ${crawl.started_snapshots || 0} active and ${crawl.pending_snapshots || 0} pending snapshots. It will resume when the runner starts again.
+                <div class="runner-message">
+                    Waiting for a runner. Start <code>archivebox run</code> in the collection directory to resume.
+                    <a href="/admin/environment/logs/">View logs</a>
                 </div>
             `;
         } else if (crawl.worker_state === 'cancelled') {
             warningHtml = `
-                <div style="padding: 8px 14px; background: rgba(139, 148, 158, 0.1); border-top: 1px solid #6e7681; color: #8b949e; font-size: 11px;">
+                <div style="padding: 8px 14px; background: rgba(139, 148, 158, 0.1); border-top: 1px solid #6e7681; color: #526171; font-size: 11px;">
                     Crawl was cancelled. ${crawl.cancelled_snapshots || 0} snapshot${(crawl.cancelled_snapshots || 0) === 1 ? '' : 's'} stopped before completion.
                 </div>
             `;
@@ -854,42 +1015,67 @@
         const maxUrlsText = (crawl.max_urls || 0) > 0 ? crawl.max_urls : 'unlimited';
         const urlLimitText = `${currentUrlCount} / ${maxUrlsText}`;
         const crawlSizeLimitText = `${crawl.crawl_output_size_display || '0 B'} / ${crawl.max_crawl_size_display || 'unlimited'}`;
-        const crawlTimeoutText = (crawl.crawl_timeout || 0) > 0 ? `${crawl.crawl_timeout}s` : 'unlimited';
+        // Show whole days for long limits without rounding custom timeouts.
+        const timeout = crawl.crawl_timeout;
+        const crawlTimeoutText = !(timeout > 0) ? 'unlimited'
+            : timeout % 86400 === 0 ? `${timeout / 86400}d`
+            : timeout % 3600 === 0 ? `${timeout / 3600}hr`
+            : timeout % 60 === 0 ? `${timeout / 60}m` : `${timeout}s`;
         const snapshotSizeLimitText = `${crawl.avg_snapshot_size_display || '0 B'} / ${crawl.max_snapshot_size_display || 'unlimited'}`;
-        const crawlBadges = [
+        const hasSettings = expanded && !crawl.collapsed;
+        const crawlBadges = hasSettings ? [
             // Public snapshot viewers get no persona: it names a private login.
-            crawl.persona ? crawlBadge('persona', 'Persona Config', crawl.persona, crawl.persona_admin_url, 'Edit persona config') : '',
-            crawlBadge('limit', 'depth', crawl.max_depth || 0, adminFieldUrl('max_depth'), 'Edit crawl depth'),
-            crawlBadge('limit', 'urls', urlLimitText, adminFieldUrl('max_urls'), 'Edit max URLs'),
-            crawlBadge('size', 'crawl size', crawlSizeLimitText, adminFieldUrl('crawl_max_size'), 'Edit max crawl size'),
-            crawlBadge('limit', 'time', crawlTimeoutText, adminFieldUrl('crawl_timeout'), 'Edit max crawl time'),
-            crawlBadge('size', 'avg snap', snapshotSizeLimitText, adminFieldUrl('snapshot_max_size'), 'Edit max snapshot size'),
-            ...(crawl.tags || []).map(tag => `<a class="crawl-badge tag" href="${escapeAttr(adminFieldUrl('tags_editor'))}" title="Edit crawl tags">#${escapeHtml(tag)}</a>`),
+            crawl.persona ? crawlBadge('<circle cx="12" cy="7" r="4"/><path d="M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2"/>', crawl.persona, crawl.persona_admin_url, 'Edit persona config') : '',
+            crawlBadge('<path d="M12 3 2 8l10 5 10-5zM2 12l10 5 10-5M2 16l10 5 10-5"/>', `Depth ${crawl.max_depth || 0}`, adminFieldUrl('max_depth'), 'Edit crawl depth'),
+            crawlBadge('<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7L12 5m2 6a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7L12 19"/>', urlLimitText, adminFieldUrl('max_urls'), 'Edit max URLs'),
+            crawlBadge('<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/>', crawlSizeLimitText, adminFieldUrl('crawl_max_size'), 'Edit max crawl size'),
+            crawlBadge('<path d="M5 3h14M5 21h14M7 3v4l10 10v4M17 3v4L7 17v4"/>', crawlTimeoutText, adminFieldUrl('crawl_timeout'), 'Edit max crawl time'),
+            crawlBadge('<path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h4"/>', `Avg ${snapshotSizeLimitText}`, adminFieldUrl('snapshot_max_size'), 'Edit max snapshot size'),
+            crawl.tags?.length ? crawlBadge('<path d="M3 3h9l10 10-9 9L3 12z"/><circle cx="8" cy="8" r="1.4"/>', crawl.tags.join(', '), adminFieldUrl('tags_editor'), 'Edit crawl tags') : '',
+        ].join('') : '';
+        const done = crawl.completed_snapshots || 0;
+        const host = (crawl.hostname || '').replace(/\.local\.?$/i, '');
+        // Queued previews omit snapshot counts. Show those on expansion
+        // so a missing count never appears as 0/0 in the queue.
+        const statsHtml = queued && !expanded ? '' : [
+            host ? crawlBadge('<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M6 6.5h2M6 17.5h2"/>', host, '', 'Machine', 'machine') : '',
+            crawlBadge('<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>', `${done}/${currentUrlCount}`, '', 'Finished snapshots', 'done'),
+            crawl.failed_snapshots ? crawlBadge('<path d="M10 4 2 19q-1 2 2 2h16q3 0 2-2L14 4q-2-4-4 0Z M12 9v5m0 3v.3"/>',
+                String(crawl.failed_snapshots), '', 'Pages the browser failed to load', 'failed') : '',
         ].join('');
-        const statsHtml = [
-            `<span class="crawl-badge count"><strong>done</strong>${crawl.completed_snapshots || 0}</span>`,
-            `<span class="crawl-badge size"><strong>active</strong>${crawl.started_snapshots || 0}</span>`,
-            `<span class="crawl-badge"><strong>pending</strong>${crawl.pending_snapshots || 0}</span>`,
-            (crawl.cancelled_snapshots || 0) > 0 ? `<span class="crawl-badge"><strong>cancelled</strong>${crawl.cancelled_snapshots}</span>` : '',
-        ].join('');
+        const showTabs = !expanded && crawlTabs?.length;
+        const details = escapeAttr(`Crawl #${crawlShortId} · ${createdDate} · ${crawl.created_by || 'unknown'}`);
+        // Reuse the browser's rendered icon and title, without a second
+        // preview loader or a close control that could hide a running tab.
+        const strip = showTabs ? `<div class="tabs crawl-tabs" role="tablist" aria-label="${name} tabs">
+            ${crawlTabs.map(button => `<div class="preview-tab" role="presentation" data-target-id="${button.dataset.targetId}">
+                <button type="button" role="tab" class="tab" aria-selected="${button.getAttribute('aria-selected')}"
+                    title="${escapeAttr(button.title)}" aria-controls="${viewport.id}">${button.innerHTML}</button>
+            </div>`).join('')}
+        </div>` : '';
 
         return `
-            <div class="crawl-item" data-crawl-id="${crawl.id || 'unknown'}">
+            <div class="crawl-item ${expanded ? 'expanded' : 'compact'} ${escapeAttr(crawl.status)}" data-crawl-id="${crawl.id || 'unknown'}">
                 <div class="crawl-header">
+                    ${toggle}
                     <div class="crawl-header-link">
                         <div class="crawl-info">
-                            <a class="crawl-label crawl-title-link" href="${escapeAttr(adminUrl)}">Crawl #${escapeHtml(crawlShortId)} ${escapeHtml(startedDate)} started by ${escapeHtml(crawl.created_by || 'unknown')}</a>
-                            <div class="crawl-badges">${crawlBadges}</div>
+                            <a class="crawl-label crawl-title-link" href="${escapeAttr(adminUrl)}" title="${name}&#10;${details}" aria-label="${name}"><strong>Crawl<span>${escapeHtml(job)}</span></strong><span>${escapeHtml(source)}</span></a>
+                            ${strip}
+                            <div class="crawl-stats">
+                                ${status}
+                                ${statsHtml}
+                                ${createdHtml}
+                            </div>
+                            <div class="crawl-actions">
+                                ${hasSettings ? `<button type="button" class="crawl-settings" aria-label="Crawl settings" title="Crawl settings" aria-expanded="${settingsCrawl === crawlId}">
+                                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
+                                </button>` : ''}
+                                ${actions}
+                            </div>
                         </div>
-                        <div class="crawl-stats">
-                            ${statsHtml}
-                        </div>
-                        ${crawlPidHtml}
-                        ${crawlDurationHtml}
-                        <span class="status-badge ${crawl.status || 'unknown'}">${crawl.is_paused ? 'paused' : (crawl.status || 'unknown')}</span>
+                        ${hasSettings ? `<div class="crawl-badges">${crawlBadges}</div>` : ''}
                     </div>
-                    ${pauseBtn}
-                    ${cancelBtn}
                 </div>
                 <div class="crawl-progress">
                     <div class="progress-bar-container">
@@ -897,14 +1083,15 @@
                              style="width: ${crawl.progress || 0}%"></div>
                     </div>
                 </div>
+                ${!expanded ? '' : crawl.collapsed ? '<div class="idle-message">Loading crawl progress…</div>' : `
                 ${warningHtml}
-                <div class="crawl-body">
+                ${setupHtml || snapshotsHtml || queuedSnapshotsNote ? `<div class="crawl-body">
                     <div class="snapshot-list">
                         ${setupHtml}
                         ${snapshotsHtml}
                         ${queuedSnapshotsNote}
                     </div>
-                </div>
+                </div>` : ''}`}
             </div>
         `;
     }
@@ -930,11 +1117,40 @@
         return dot;
     }
 
+    const nodeBadge = document.getElementById('metric-nodes');
+    // The collapsed strip clips overflowing badges. Use the top layer so the
+    // host list stays visible even when the monitor docks at the bottom.
+    const nodeTooltip = nodeBadge && HTMLElement.prototype.showPopover ? document.createElement('div') : null;
+    if (nodeTooltip) {
+        nodeTooltip.id = 'metric-nodes-tooltip';
+        nodeTooltip.popover = 'manual';
+        nodeTooltip.setAttribute('role', 'tooltip');
+        monitor.append(nodeTooltip);
+        function showNodes() {
+            const rect = nodeBadge.getBoundingClientRect();
+            nodeTooltip.showPopover();
+            const left = Math.min(rect.left, innerWidth - nodeTooltip.offsetWidth - 8);
+            const top = rect.bottom + 6 + nodeTooltip.offsetHeight <= innerHeight
+                ? rect.bottom + 6 : rect.top - nodeTooltip.offsetHeight - 6;
+            nodeTooltip.style.left = Math.max(8, left) + 'px';
+            nodeTooltip.style.top = Math.max(8, top) + 'px';
+        }
+        const hideNodes = () => nodeTooltip.hidePopover();
+        nodeBadge.addEventListener('mouseenter', showNodes);
+        nodeBadge.addEventListener('mouseleave', hideNodes);
+        nodeBadge.addEventListener('focus', showNodes);
+        nodeBadge.addEventListener('blur', hideNodes);
+        document.addEventListener('keydown', event => { if (event.key === 'Escape') hideNodes(); });
+        window.addEventListener('scroll', hideNodes, true);
+        window.addEventListener('resize', hideNodes);
+    }
+
     function metricBadge(name, text, tooltip, stale = false, sampleTimes = []) {
         const el = document.getElementById(`metric-${name}`);
         if (!el) return;
         el.querySelector('.metric-text').textContent = text;
-        el.title = tooltip;
+        if (el === nodeBadge && nodeTooltip) nodeTooltip.textContent = tooltip;
+        else el.title = tooltip;
         el.setAttribute('aria-label', `${text}. ${tooltip}`);
         el.classList.toggle('stale', stale);
         if (sampleTimes.some(Boolean)) el.dataset.sampleTimes = JSON.stringify(sampleTimes.filter(Boolean));
@@ -954,13 +1170,18 @@
     function updateMetrics(data) {
         const telemetry = document.getElementById('progress-telemetry');
         telemetry.hidden = !data.is_admin;
-        if (!data.is_admin) return;
+        if (!data.is_admin) {
+            nodeTooltip?.hidePopover();
+            return;
+        }
         const metrics = data.metrics;
         const age = ts => ts ? Math.max(0, Math.round(serverNowMs() / 1000 - ts)) : null;
         const stale = !metrics || age(metrics.sampled_at) > 180;
         const system = metrics?.system || {};
         const systemStale = !system.sampled_at || age(system.sampled_at) > 180;
-        const sample = [metrics?.sampled_at, system.sampled_at, data.collection?.sampled_at, stale, systemStale].join(':');
+        // Captures can stop or resume between minute-long throughput samples.
+        const idle = data.snapshots_active === 0;
+        const sample = [metrics?.sampled_at, system.sampled_at, data.collection?.sampled_at, stale, systemStale, idle].join(':');
         // Samples change about once a minute. Keep their DOM and formatting
         // between capture polls; refresh relative age when a badge is inspected.
         if (sample === renderedMetricsSample) return;
@@ -969,14 +1190,17 @@
         const gb = (value, compact = false) => value == null ? '—' : value >= 1e12 ? `${shortNumber(value / 1e12)} TB` : `${Number((value / 1e9).toFixed(compact ? (value < 10e9 ? 1 : 0) : 2))} GB`;
         const sampled = ts => ts ? `Sampled ${age(ts)} seconds ago; refreshes about once a minute.` : 'Waiting for a background sample.';
         const rate = metrics?.throughput;
-        // The rolling hour remains meaningful between crawls and on compact
-        // polls that omit the worker inventory.
+        // Keep the rolling hour for the tooltip and queue ETA even when idle.
         document.getElementById('metric-throughput').hidden = !rate;
-        metricBadge('throughput', rate ? `${rate.last_hour} URLs/hr${rate.last_hour ? ` ~${shortNumber(60 / rate.last_hour)}min/ea` : ''}` : 'URLs/hr —',
-            rate ? `${rate.last_30_minutes} finished in the last 30 minutes. Rolling hour for this view; minutes/snapshot is the completion interval, not individual capture duration. Partial captures count; cancelled snapshots without a completion time do not. ${sampled(metrics.sampled_at)}` : sampled(null), stale, [metrics?.sampled_at]);
+        const hourly = idle ? 0 : rate?.successful;
+        const seconds = 3600 / hourly;
+        const interval = seconds >= 1 ? Math.round(seconds) : seconds < 0.1 ? '<0.1' : shortNumber(seconds);
+        metricBadge('throughput', hourly != null ? `${hourly} URLs/hr${hourly ? ` ~${interval}s/URL` : ''}` : 'URLs/hr —',
+            rate ? `Last hour · ${rate.successful} URLs saved, ${rate.last_hour} attempts, ${rate.navigation_failures || 0} Chrome navigation failures. Last 30 minutes · ${rate.last_30_minutes} attempts. ${sampled(metrics.sampled_at)}` : sampled(null), stale, [metrics?.sampled_at]);
         const nodes = !stale && metrics?.nodes;
-        document.getElementById('metric-nodes')?.toggleAttribute('hidden', !nodes);
+        nodeBadge?.toggleAttribute('hidden', !nodes);
         if (nodes) metricBadge('nodes', nodes.label, nodes.title, nodes.warning);
+        else nodeTooltip?.hidePopover();
         const available = system.container_memory_available_bytes == null ? system.memory_available_bytes : Math.min(system.memory_available_bytes, system.container_memory_available_bytes);
         metricBadge('resources', `${system.load_avg && system.cpu_count > 0 ? `${Math.round(100 * system.load_avg[0] / system.cpu_count)}%` : '—'} · RAM ${gb(available, true)}`,
             `${system.load_avg ? `Host load averages (1 / 5 / 15 minutes): ${system.load_avg.map(n => n.toFixed(2)).join(' / ')} across ${system.cpu_count} CPUs. Percentage is 1-minute load / core count, not CPU utilization; 100% means load equals the number of cores. ` : ''}Available host RAM: ${gb(system.memory_available_bytes)} / ${gb(system.memory_total_bytes)}.${system.container_memory_limit_bytes != null ? ` Container headroom: ${gb(system.container_memory_available_bytes)} / ${gb(system.container_memory_limit_bytes)} limit.` : ''} Swap: ${gb(system.swap_free_bytes)} free / ${gb(system.swap_total_bytes)} total. ${sampled(system.sampled_at)}`, systemStale, [system.sampled_at]);
@@ -994,10 +1218,17 @@
         document.querySelector('#metric-storage .metric-text').replaceChildren(`${archiveSize || '—'} `, freeSpaceLabel);
     }
 
+    // The tab controls also re-render the tree outside updateProgress.
+    function hasActivity(data) {
+        return data.active_crawls?.length || data.crawls_queued || data.crawls_active ||
+            data.snapshots_queued || data.snapshots_active || data.archiveresults_queued || data.archiveresults_active;
+    }
+
     function updateProgress(data) {
         const serverMs = Date.parse(data.server_time || '');
         if (Number.isFinite(serverMs)) serverClockOffsetMs = serverMs - Date.now();
         if (data.is_admin) {
+            if (data.collection) document.dispatchEvent(new CustomEvent('archivebox:collection', {detail: data.collection}));
             latestMetrics = data.metrics || latestMetrics;
             latestCollection = data.collection || latestCollection;
             data.metrics = latestMetrics;
@@ -1019,19 +1250,14 @@
         }
         idleMessage.style.color = '';
 
-        // Calculate if there's activity
-        const hasActivity = (data.active_crawls || []).length > 0 ||
-                           data.crawls_queued > 0 || data.crawls_active > 0 ||
-                           data.snapshots_queued > 0 || data.snapshots_active > 0 ||
-                           data.archiveresults_queued > 0 || data.archiveresults_active > 0;
         if (data.active_crawls && detailsVisible()) {
-            idleTicks = hasActivity ? 0 : idleTicks + 1;
+            idleTicks = hasActivity(data) ? 0 : idleTicks + 1;
             setPollingDelay(idleTicks > 5 ? 10000 : 2000);
         }
         // A passive poll can have fresh runner status without a queue sample.
         const status = document.getElementById('metric-status');
         if (data.snapshots_queued == null) {
-            setOrchestratorState(data.orchestrator_running ? 'idle' : 'stopped', data.orchestrator_running ? 'Runner online' : 'Runner stopped');
+            setOrchestratorState(data.orchestrator_running ? 'idle' : 'stopped', data.orchestrator_running ? 'Runner online' : 'Waiting for activity');
             status.title = 'Runner status from the latest background check.';
             status.setAttribute('aria-label', status.textContent.trim());
             return;
@@ -1043,7 +1269,7 @@
         if (hasWorkers) {
             setOrchestratorState('running', 'Running');
         } else if (!data.orchestrator_running) {
-            setOrchestratorState('stopped', 'Runner stopped');
+            setOrchestratorState('stopped', 'Waiting for activity');
         } else {
             setOrchestratorState('idle', 'Idle');
         }
@@ -1061,8 +1287,9 @@
             ].filter(([value]) => value > 0).map(([value, unit]) => `${value}${unit}`);
             queueEta = ` (~${parts.join(' ')})`;
         }
-        document.getElementById('orchestrator-text').textContent = `${count(data.snapshots_active)} - ${count(data.snapshots_queued)} queued${queueEta}`;
-        status.title = `${hasWorkers ? 'Running' : data.orchestrator_running ? 'Idle' : 'Runner stopped'}. Snapshots: ${count(data.snapshots_active)} active, ${count(data.snapshots_queued)} queued. Crawl Jobs: ${count(data.crawls_active)} active, ${count(data.crawls_queued)} queued. Downloads: ${count(data.downloads_active)} active, ${count(data.downloads_queued)} queued.${data.orchestrator_pid ? ` Runner PID ${data.orchestrator_pid}.` : ''}`;
+        document.getElementById('orchestrator-text').textContent = data.snapshots_active === 0 && data.snapshots_queued === 0
+            ? '0 queued' : `${count(data.snapshots_active)} - ${count(data.snapshots_queued)} queued${queueEta}`;
+        status.title = `${hasWorkers ? 'Running' : data.orchestrator_running ? 'Idle' : 'Waiting for activity'}. Snapshots: ${count(data.snapshots_active)} active, ${count(data.snapshots_queued)} queued. Crawl Jobs: ${count(data.crawls_active)} active, ${count(data.crawls_queued)} queued. Downloads: ${count(data.downloads_active)} active, ${count(data.downloads_queued)} queued.${data.orchestrator_pid ? ` Runner PID ${data.orchestrator_pid}.` : ''}`;
         if (data.total_workers == null) {
             status.title = `Snapshots: ${count(data.snapshots_active)} active, ${count(data.snapshots_queued)} queued. Expand for live worker counts.`;
         }
@@ -1075,14 +1302,83 @@
         if (!data.active_crawls || !detailsVisible()) return;
 
         badgeIcons = new Map(Object.entries(data.badge_icons || {}));
+        // Rank running hooks first on entry. Subsequent hook starts and
+        // exits must not move a surviving card out from under the pointer.
+        const positions = new Map((latestTree?.active_crawls || []).flatMap(c => c.active_snapshots)
+            .map((row, index) => [row.id || row[0], index]));
+        const rank = row => Array.isArray(row) ? Infinity : positions.get(row.id) ?? positions.size;
+        // A different node may still be sampling, or have an older result.
+        // Keep the latest count until a fresh sample (including zero) arrives.
+        const prior = new Map(latestTree?.active_crawls.map(c => [c.id, c]));
+        for (const crawl of data.active_crawls) {
+            crawl.active_snapshots.sort((a, b) => rank(a) - rank(b));
+            const last = prior.get(crawl.id);
+            if (last?.totals_sampled_at > (crawl.totals_sampled_at ?? 0)) {
+                crawl.failed_snapshots = last.failed_snapshots;
+                crawl.totals_sampled_at = last.totals_sampled_at;
+            }
+        }
+        latestTree = data;
+        // Keep the icon even when the selected tab's crawl is collapsed.
+        const visibleIds = new Set(data.active_crawls.flatMap(crawl => crawl.active_snapshots.map(snapshot => snapshot.id)));
+        for (const tab of data.screencasts || []) visibleIds.add(tab.id);
+        for (const id of snapshotMedia.keys()) {
+            if (!visibleIds.has(id)) snapshotMedia.delete(id);
+        }
+        if (expandedCrawl && !data.active_crawls.some(crawl => crawl.id === expandedCrawl)) expandedCrawl = 'auto';
         updateScreencastPanel(data);
+        renderTree(data);
+    }
 
-        // Render crawl tree
+    function renderTree(data) {
         if (data.active_crawls.length > 0) {
             idleMessage.style.display = 'none';
-            const queuedCrawlsNote = renderOverflowNotes(data.hidden_crawls, 'crawl');
-            replaceCrawlTree(data.active_crawls.map(c => renderCrawl(c)).join('') + queuedCrawlsNote);
-        } else if (hasActivity) {
+            const hidden = data.hidden_crawls || [];
+            // Replace the selected preview with its details in place, even
+            // when all three regular slots are occupied by running crawls.
+            const previews = new Map((data.queued_crawls || []).map(c => [c.id, {...c, status: 'queued', collapsed: true}]));
+            const cards = [];
+            for (const crawl of data.active_crawls) {
+                if (previews.has(crawl.id)) previews.set(crawl.id, crawl);
+                else cards.push(crawl);
+            }
+            // Tabular digits let all rows reserve the widest counters without
+            // measuring the DOM on each poll or padding small jobs for 5-digit totals.
+            let doneChars = 0;
+            let failedChars = 0;
+            for (const crawl of cards) {
+                if (crawl.status !== 'started') continue;
+                const total = Math.max(crawl.total_snapshots || 0, crawl.urls_count || 0);
+                doneChars = Math.max(doneChars, `${crawl.completed_snapshots || 0}/${total}`.length);
+                if (crawl.failed_snapshots) failedChars = Math.max(failedChars, String(crawl.failed_snapshots).length);
+            }
+            crawlTree.style.setProperty('--done-width', `${doneChars}ch`);
+            crawlTree.style.setProperty('--failed-width', failedChars ? `calc(${failedChars}ch + 28px)` : '0px');
+            const queue = Array.from(previews.values(), crawl => renderCrawl(crawl));
+            const more = hidden.filter(item => item.status === 'queued');
+            // Some newest jobs already appear in cards. The five oldest
+            // always end the queue, regardless of how many crawls are running.
+            if (more.length) queue.splice(-5, 0, renderOverflowNotes(more, 'crawl'));
+            const overflow = renderOverflowNotes(hidden.filter(item => item.status !== 'queued'), 'crawl');
+            const byCrawl = new Map();
+            const active = new Map((data.screencasts || []).filter(tab => tab.active).map(tab => [tab.id, tab.crawl_id]));
+            for (const button of tabs.querySelectorAll('.tab')) {
+                const id = active.get(button.dataset.targetId);
+                if (!id) continue;
+                if (!byCrawl.has(id)) byCrawl.set(id, []);
+                byCrawl.get(id).push(button);
+            }
+            replaceCrawlTree(cards.map(c => renderCrawl(c, byCrawl.get(c.id))).join('') + overflow + queue.join(''));
+            if (focusSnapshot) {
+                const toggle = crawlTree.querySelector(`[data-snapshot-id="${focusSnapshot}"] .snapshot-toggle`);
+                if (toggle) {
+                    toggle.focus({preventScroll: true});
+                    const row = toggle.closest('.snapshot-item');
+                    treeContainer.scrollTop += row.getBoundingClientRect().top - treeContainer.getBoundingClientRect().top;
+                    focusSnapshot = '';
+                }
+            }
+        } else if (hasActivity(data)) {
             idleMessage.style.display = 'none';
             replaceCrawlTree(`
                 <div class="idle-message">
@@ -1094,10 +1390,11 @@
             // Build the URL for recent crawls (last 24 hours)
             var yesterday = new Date(Date.now() - 24*60*60*1000).toISOString().split('T')[0];
             var recentUrl = '/admin/crawls/crawl/?created_at__gte=' + yesterday + '&o=-1';
-            idleMessage.innerHTML = `No active crawls (${data.crawls_queued || 0} pending, ${data.crawls_active || 0} started, <a href="${recentUrl}" style="color: #58a6ff;">${data.crawls_recent || 0} recent</a>)`;
+            idleMessage.innerHTML = `No active crawls (${data.crawls_queued || 0} pending, ${data.crawls_active || 0} started, <a href="${recentUrl}" style="color: #175fa6;">${data.crawls_recent || 0} recent</a>)`;
             replaceCrawlTree('');
         }
 
+        paintLivePreview(viewport.querySelector('img'));
         pruneHookState();
         updateDurationBadges();
     }
@@ -1117,6 +1414,7 @@
         return onScreen && detailOnScreen && !isCollapsed && !document.hidden;
     }
     let progressRequestInFlight = false;
+    let actionPendingRefresh = false;
     let expandedSnapshotBucket = '';
     let expansionFocus = null;
 
@@ -1137,14 +1435,26 @@
         // other tabs can otherwise wait on its entry lock despite no-store responses.
         const omittedTree = !detailsVisible();
         const requestedBucket = expandedSnapshotBucket;
+        const requestedCrawl = expandedCrawl;
+        const selectionChanged = () => requestedBucket !== expandedSnapshotBucket || requestedCrawl !== expandedCrawl;
         const requestUrl = new URL(progressEndpoint);
+        // After a successful PATCH, bypass any node's pre-action tree.
+        if (actionPendingRefresh) {
+            requestUrl.searchParams.set('poll', '0');
+            actionPendingRefresh = false;
+        }
         const sampledAt = Math.min(latestMetrics?.sampled_at || 0, latestCollection?.sampled_at || 0);
         if (!sampledAt || serverNowMs() / 1000 - sampledAt >= 60) requestUrl.searchParams.set('metrics', '1');
         const rows = !backgroundPolling && window.archiveboxLibraryLayout?.liveRows();
         if (rows?.length) requestUrl.searchParams.set('rows', rows);
         if (backgroundPolling) requestUrl.searchParams.set('background', '1');
         if (omittedTree) requestUrl.searchParams.set('tree', '0');
-        else if (requestedBucket) requestUrl.searchParams.set('more_snapshots', requestedBucket);
+        else {
+            if (useScreenshots()) requestUrl.searchParams.set('screenshots', '1');
+            requestUrl.searchParams.set('expanded_crawl', requestedCrawl);
+            if (pinnedTab && pinnedTab === expandedSnapshot) requestUrl.searchParams.set('focus_snapshot', pinnedTab);
+            if (requestedBucket) requestUrl.searchParams.set('more_snapshots', requestedBucket);
+        }
         fetch(requestUrl, { credentials: 'same-origin', cache: 'no-store' })
             .then(response => {
                 httpStatus = response.status;
@@ -1162,10 +1472,13 @@
                     console.error('Progress API error:', data.error, data.traceback);
                     setOrchestratorState('error', 'Backend not responding');
                     idleMessage.textContent = 'API Error: ' + data.error;
-                    idleMessage.style.color = '#f85149';
+                    idleMessage.style.color = '#b4232a';
                     return;
                 }
-                if (data.rows) window.archiveboxLibraryLayout.updateRows(data.rows);
+                if (data.rows) {
+                    window.archiveboxLibraryLayout.updateRows(data.rows);
+                    updateRateLimitBadges();
+                }
                 monitor.classList.toggle('is-guest', data.is_admin === false);
                 // An empty live snapshot has no cards to update. Load its final
                 // server-rendered results once, without interrupting opened files.
@@ -1179,7 +1492,7 @@
                     window.location.reload();
                     return;
                 }
-                if (!omittedTree && requestedBucket !== expandedSnapshotBucket) return;
+                if (actionPendingRefresh || (!omittedTree && selectionChanged())) return;
                 const restoreExpansionFocus = expansionFocus && document.activeElement === expansionFocus.link;
                 updateProgress(data);
                 if (rows?.length && performance.now() < 4500) setPollingDelay(1000);
@@ -1202,12 +1515,12 @@
                 metricBadge('web', httpStatus ? `Web HTTP ${httpStatus}` : 'Web unavailable', `Last progress request failed after ${Math.round(performance.now() - requestStarted)} ms. ${new Date().toLocaleTimeString()}.`, true);
                 setOrchestratorState('error', 'Backend not responding');
                 idleMessage.textContent = 'Fetch Error: ' + error.message;
-                idleMessage.style.color = '#f85149';
+                idleMessage.style.color = '#b4232a';
             })
             .finally(() => {
                 progressRequestInFlight = false;
                 // Expanded while a tree-less poll was in flight: load the tree now.
-                if (detailsVisible() && pollInterval && (omittedTree || requestedBucket !== expandedSnapshotBucket)) fetchProgress();
+                if (actionPendingRefresh || (detailsVisible() && pollInterval && (omittedTree || selectionChanged()))) fetchProgress();
             });
     }
 
@@ -1220,12 +1533,26 @@
             clearInterval(screencastFrameInterval);
             return;
         }
-        if (!detailsVisible() || !frameOnScreen || screencastPanel.dataset.mode !== 'frame') return;
-        const currentSrc = screencastPanel.dataset.frameUrl;
-        if (!currentSrc || screencastPanel.dataset.currentFrameKey !== screencastPanel.dataset.desiredFrameKey) return;
-        const nextUrl = new URL(currentSrc, window.location.href);
-        nextUrl.searchParams.set('v', Date.now().toString());
-        loadScreencastFrame(nextUrl.toString(), screencastPanel.dataset.desiredFrameKey);
+        if (pendingFrame || !selectedTab || !frameOnScreen || !detailsVisible()) return;
+        let next;
+        if (openTabs.length > 1 && canFollowTabs() && (!placeholder.hidden || performance.now() >= followUntil)) {
+            // Several workers may finish navigation together. Keep the
+            // current view for its full turn before following a new load.
+            const live = openTabs.filter(tab => tab.loaded_at);
+            for (const tab of live) {
+                if (followedLoads.get(tab.id) !== tab.loaded_at && (!next || tab.loaded_at > next.loaded_at)) next = tab;
+            }
+            if (next) {
+                // A missing JPEG must not block the other loads. Rotation
+                // below will revisit this tab while the cast is still live.
+                followedLoads.set(next.id, next.loaded_at);
+            } else if (selectedTab.screencast_url && live.length) {
+                const index = live.findIndex(tab => tab.id === lastTriedTab);
+                next = live[(index + 1) % live.length];
+            }
+            if (next) lastTriedTab = next.id;
+        }
+        loadScreencastFrame(next);
     }, screencastFrameMs);
 
     function startPolling() {
@@ -1294,7 +1621,7 @@
         if (!url || !action) return;
         setActionButtonState(btn, true);
 
-        fetch(buildApiUrl(url), {
+        return fetch(url, {
             method: 'PATCH',
             headers: buildApiHeaders(),
             credentials: 'same-origin',
@@ -1303,7 +1630,8 @@
         .then(response => response.json().then(data => ({response, data})))
         .then(({response, data}) => {
             if (!response.ok) throw new Error(data.detail || data.error || `HTTP ${response.status}`);
-            if (data.error) console.error(`${errorLabel} error:`, data.error);
+            if (data.error) throw new Error(data.error);
+            actionPendingRefresh = true;
             fetchProgress();
         })
         .catch(error => {
@@ -1327,8 +1655,52 @@
     });
 
     crawlTree.addEventListener('click', function(event) {
+        const tab = event.target.closest('.crawl-tabs .tab');
+        if (tab) {
+            const id = tab.parentNode.dataset.targetId;
+            expandedSnapshot = focusSnapshot = id;
+            selectCrawl(tab.closest('.crawl-item').dataset.crawlId, id, true);
+            return;
+        }
+        const plainClick = event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+        const snapshotToggle = event.target.closest('.snapshot-toggle');
+        const snapshotLink = plainClick && event.target.closest('.snapshot-header-link');
+        if (snapshotToggle || snapshotLink) {
+            const id = event.target.closest('.snapshot-item').dataset.snapshotId;
+            const hasTab = latestTree.screencasts?.some(item => item.id === id);
+            if (snapshotLink && !hasTab) return;
+            event.preventDefault();
+            if (snapshotToggle) expandedSnapshot = expandedSnapshot === id ? '' : id;
+            if (hasTab) selectCrawl(event.target.closest('.crawl-item').dataset.crawlId, id, true);
+            else renderTree(latestTree);
+            snapshotToggle?.focus({preventScroll: true});
+            return;
+        }
+        const header = event.target.closest('.crawl-header');
+        const settings = event.target.closest('.crawl-settings');
+        if (settings) {
+            // Keep the disclosure open across progress polls for this crawl only.
+            const id = header.closest('.crawl-item').dataset.crawlId;
+            settingsCrawl = settingsCrawl === id ? '' : id;
+            settings.setAttribute('aria-expanded', String(settingsCrawl === id));
+            return;
+        }
+        const title = plainClick && event.target.closest('.crawl-title-link');
+        if (header && (title || !event.target.closest('a, button:not(.crawl-toggle)'))) {
+            const id = header.closest('.crawl-item').dataset.crawlId;
+            const opening = title || header.querySelector('.crawl-toggle').getAttribute('aria-expanded') === 'false';
+            // Prefer a live tab over a saved screenshot, even if all tabs
+            // for this crawl have been hidden in the browser.
+            const matches = latestTree.screencasts?.filter(item => item.crawl_id === id) || [];
+            if (title && !matches.length) return;
+            event.preventDefault();
+            const live = matches.find(item => item.active && item.id === selectedTab?.id)
+                || matches.find(item => item.active) || matches[0];
+            selectCrawl(opening ? id : '', opening ? live?.id : undefined, true);
+            return;
+        }
         const expansion = event.target.closest('a[data-expand-progress-snapshots]');
-        if (expansion && event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        if (expansion && plainClick) {
             event.preventDefault();
             expandedSnapshotBucket = expansion.dataset.expandProgressSnapshots;
             expansionFocus = {
@@ -1396,7 +1768,6 @@
         }
         const previousMode = pollMode;
         pollMode = mode;
-        if (mode !== 'detail') delete screencastPanel.dataset.desiredFrameKey;
         if (mode !== 'away') {
             resumeVisiblePolling();
         } else if (!awayTimer && !backgroundPolling) {
@@ -1424,11 +1795,13 @@
             else onScreen = visible;
         }
         visibilityChanged();
+        if (frameOnScreen && selectedTab && !placeholder.hidden) loadScreencastFrame();
     }, { threshold: [0, 0.001] });
     viewportObserver.observe(monitor);
     viewportObserver.observe(detailPanel);
     viewportObserver.observe(screencastPanel);
     document.addEventListener('visibilitychange', visibilityChanged);
+    updateRateLimitBadges();
     const durationInterval = setInterval(() => {
         if (!monitor.isConnected) {
             badgeObserver.disconnect();
@@ -1439,6 +1812,7 @@
             clearInterval(durationInterval);
             return;
         }
+        updateRateLimitBadges();
         if (detailsVisible()) updateDurationBadges();
     }, 1000);
 })();

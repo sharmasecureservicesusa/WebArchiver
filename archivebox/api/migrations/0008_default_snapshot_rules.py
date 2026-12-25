@@ -6,6 +6,8 @@ from django.db import migrations
 
 
 def create_rules(apps, schema_editor, *, reverse=False):
+    # Existing archives need the same rules as new ones. Seed in a migration
+    # so later edits, disabling and deletion survive every init and restart.
     db = schema_editor.connection.alias
     rules = apps.get_model("api", "Rule").objects.using(db)
     tags = apps.get_model("core", "Tag").objects.using(db)
@@ -53,11 +55,10 @@ def create_rules(apps, schema_editor, *, reverse=False):
 
     create(
         "🛑 Stalled-snapshot-cleanup",
-        "UPDATE",
+        "PERIODIC",
         [
             {
                 "type": "search",
-                "periodic": True,
                 "query": (
                     "status:started ~modified_at__past_days:2\n"
                     "~archiveresult__modified_at__past_days:2\n"
@@ -82,6 +83,7 @@ def retry_days(attempt):
 import os
 import sys
 from datetime import timedelta
+from uuid import NAMESPACE_URL, uuid5
 from archivebox.config.django import setup_django
 
 setup_django()
@@ -127,6 +129,13 @@ with sqlite_immediate_transaction_mode("default"), transaction.atomic():
     count, _ = Tag.get_or_create_by_name(f"retries={attempt + 1}", defaults=owner)
     seed.remove_tag_ids([tag.pk for tag in counts])
     seed.add_tag_ids([count.pk])
+    # Each new attempt gets its own classification. Keep explicit crawl tags.
+    explicit = {tag.casefold() for tag in seed.crawl.parse_tag_names(seed.crawl.tags_str)}
+    if "blocked" not in explicit and Rule.objects.filter(
+        pk=uuid5(NAMESPACE_URL, "https://archivebox.io/admin/rules/🏷️ Tag-blocked-snapshots"),
+        enabled=True, actions__1__add_tags="blocked",
+    ).exists():
+        seed.remove_tag_ids(seed.tags.filter(name__iexact="blocked").values_list("pk", flat=True))
 
     # Mark the source after copying its tags. Creation can precede capture by months.
     tag, _ = Tag.get_or_create_by_name(f"retried={localdate(seed.created_at)}", defaults=owner)
@@ -135,15 +144,22 @@ with sqlite_immediate_transaction_mode("default"), transaction.atomic():
 """
     create(
         "↻ Auto-retry-failed-snapshots",
-        "CAPTURE_COMPLETED",
+        "PERIODIC",
         [
             {
                 "type": "search",
-                "periodic": True,
                 "query": (
-                    "status:sealed ~modified_at__past_days:4 ~downloaded_at__past_days:4\n"
+                    "status:sealed retry_at__isnull:true ~modified_at__past_days:4 ~downloaded_at__past_days:4\n"
                     "~tags__name__istartswith:retried= ~tags__name__exact:retries=8 AND (\n"
                     "  (tags__name__exact:stalled AND ~tags__name__exact:retry) OR\n"
+                    # A saved screenshot or DOM can just be the rate-limit page.
+                    # Chrome emits retry_at for a usable Retry-After response.
+                    "  (tags__name__exact:blocked AND (\n"
+                    '    archiveresult__chrome__on_snapshot__30_chrome_navigate__failed__output_str__iregex:"^HTTP 429(:| |$)" OR\n'
+                    '    archiveresult__chrome__on_snapshot__30_chrome_navigate__failed__output_json__status__regex:"^429$" OR\n'
+                    '    (archiveresult__chrome__on_snapshot__30_chrome_navigate__failed__output_json__status__regex:"^503$" AND\n'
+                    '     archiveresult__chrome__on_snapshot__30_chrome_navigate__failed__output_json__retry_at__regex:"^[0-9]{4}-")\n'
+                    "  )) OR\n"
                     "  (failed_plugins__gte:4 AND failed_plugins__gte:saved_plugins) OR\n"
                     # Older captures can have successful outputs without recorded byte sizes.
                     "  ((failed_plugins__gt:0 OR tags__name__exact:stalled) AND ~archiveresult__status__exact:succeeded)\n)"

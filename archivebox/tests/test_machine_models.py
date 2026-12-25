@@ -498,6 +498,16 @@ class TestNetworkInterfaceModel:
 
         assert interface1.id == interface2.id
 
+    def test_networkinterface_refresh_renews_unchanged_interface(self):
+        interface = NetworkInterface.current(refresh=True)
+        NetworkInterface.objects.filter(pk=interface.pk).update(modified_at=timezone.now() - timedelta(days=1))
+        interface.refresh_from_db()
+        before = timezone.now()
+        refreshed = NetworkInterface.current(refresh=True)
+        refreshed.refresh_from_db()
+        assert refreshed.modified_at >= before
+        assert NetworkInterface.current(refresh=True) is refreshed
+
     def test_networkinterface_manager_current(self):
         """NetworkInterface.objects.current() should return current interface."""
         interface = NetworkInterface.current()
@@ -681,11 +691,23 @@ class TestProcessModel:
         ):
             process = Process(machine=self.machine, cmd=[command], env={"PYTHON_BINARY": configured})
             with CaptureQueriesContext(connection) as queries:
-                match = process.hydrate_binary_from_context(plugin_name="python", hook_path=script)
-            assert match == expected
+                prior, subscribed = process.prepare_hook_start(plugin_name="python", hook_path=script)
+            assert prior is None and not subscribed
+            assert process.binary == expected
             assert process.binary_id == (expected.pk if expected else None)
             lookups = [q for q in queries if 'FROM "machine_binary"' in q["sql"]]
             assert len(lookups) == 1
+            assert len(queries) == 1
+            assert 'FROM "machine_process"' in lookups[0]["sql"]
+
+        process.pid = os.getpid()
+        process.started_at = timezone.now()
+        process.save()
+        prior, _ = process.prepare_hook_start(plugin_name="python", hook_path=script)
+        assert prior == process.pk
+        process.started_at += timedelta(seconds=1)
+        prior, _ = process.prepare_hook_start(plugin_name="python", hook_path=script)
+        assert prior is None
 
     def test_process_creation(self):
         """Process should be created with default values."""

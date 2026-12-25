@@ -23,7 +23,7 @@ from archivebox.plugins.discovery import BUILTIN_PLUGINS_DIR, get_plugin_apps, g
 
 # DATABASE_ENGINE config selects the backend (sqlite by default); the
 # sqlite-vs-postgres helpers live in archivebox.misc.db.
-from archivebox.misc.db import is_postgres, postgres_db_params
+from archivebox.misc.db import is_postgres, load_db_machine_configs, load_db_secret, postgres_db_params, uses_crawl_claims
 
 from .settings_logging import SETTINGS_LOGGING
 
@@ -105,11 +105,12 @@ MIDDLEWARE = [
     "archivebox.api.webhook_events.WebhookActionMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "archivebox.core.middleware.HealthCheckMiddleware",
+    "archivebox.core.middleware.MigrationMiddleware",
     "archivebox.core.middleware.TimezoneMiddleware",
     "archivebox.core.middleware.CacheControlMiddleware",
     "archivebox.core.middleware.UIGZipMiddleware",
     "archivebox.core.middleware.AdminCookieIsolationMiddleware",
-    "django.contrib.sessions.middleware.SessionMiddleware",
+    "archivebox.core.middleware.ArchiveBoxSessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "archivebox.api.middleware.ApiCorsMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -222,7 +223,7 @@ if ALLAUTH_ENABLED:
         for backend in AUTHENTICATION_BACKENDS
     ]
     ACCOUNT_ADAPTER = "archivebox.auth.adapters.ArchiveBoxAccountAdapter"
-    ACCOUNT_SIGNUP_ENABLED = False
+    ACCOUNT_SIGNUP_ENABLED = CONFIG.REGISTRATION_ENABLED and CONFIG.ACCOUNT_SIGNUP_ENABLED
     SOCIALACCOUNT_ADAPTER = "archivebox.auth.adapters.ArchiveBoxSocialAccountAdapter"
     ACCOUNT_LOGIN_METHODS = {"username", "email"}
     ACCOUNT_SIGNUP_FIELDS = ["email*", "username*", "password1*", "password2*"]
@@ -353,7 +354,10 @@ CACHES = {
     # on local scratch without letting scrolling evict search results.
     "thumbnails": {
         "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
-        "LOCATION": CONFIG.TMP_DIR / "thumbnails",
+        # The web process and the capture can be on different nodes. Use
+        # the collection's temporary directory for these snapshot-keyed
+        # previews, keeping sockets and other runtime state per machine.
+        "LOCATION": (CONFIG.TMP_DIR.parent if CONFIG.TMP_DIR == CONSTANTS.DEFAULT_TMP_DIR else CONFIG.TMP_DIR) / "thumbnails",
         "KEY_PREFIX": hashlib.sha256(str(CONSTANTS.DATA_DIR).encode()).hexdigest(),
         "OPTIONS": {"MAX_ENTRIES": 256},
     },
@@ -374,13 +378,7 @@ CACHES = {
     },
 }
 
-EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend" if CONFIG.EMAIL_HOST else "django.core.mail.backends.console.EmailBackend"
-EMAIL_HOST = CONFIG.EMAIL_HOST
-EMAIL_PORT = CONFIG.EMAIL_PORT
-EMAIL_HOST_USER = CONFIG.EMAIL_HOST_USER
-EMAIL_HOST_PASSWORD = CONFIG.EMAIL_HOST_PASSWORD
-EMAIL_USE_TLS = CONFIG.EMAIL_USE_TLS
-EMAIL_USE_SSL = CONFIG.EMAIL_USE_SSL
+MAILERS = {"default": {"BACKEND": "archivebox.auth.mail.EmailBackend"}}
 DEFAULT_FROM_EMAIL = CONFIG.DEFAULT_FROM_EMAIL
 
 
@@ -427,18 +425,9 @@ CHANNEL_LAYERS = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}
 # Check the persisted stores explicitly: CONFIG.SECRET_KEY already contains
 # a random default when neither store has a key.
 SECRET_KEY = CONFIG.SECRET_KEY
-_secret_in_db = None
-_machines = []
-try:
-    from archivebox.misc.db import load_db_machine_configs, load_db_secret
-
-    _machines = load_db_machine_configs(CONFIG, required=True)
-    _secret_in_db = load_db_secret(CONFIG, configs=_machines)
-    SECRET_KEY = CONFIG.SECRET_KEY = _secret_in_db or SECRET_KEY
-except Exception as err:
-    if is_postgres(CONFIG):
-        raise
-    logger.warning("Unable to load DB secret; retaining file/env key (%s)", type(err).__name__)
+_machines = load_db_machine_configs(CONFIG, required=True)
+_secret_in_db = load_db_secret(CONFIG, configs=_machines)
+SECRET_KEY = CONFIG.SECRET_KEY = _secret_in_db or SECRET_KEY
 
 _storage = storage_settings(_machines, SECRET_KEY)
 del _machines
@@ -521,10 +510,12 @@ if BASE_URL_IS_HTTPS or not CONFIG.BASE_URL:
 CSRF_COOKIE_SECURE = BASE_URL_IS_HTTPS
 SESSION_COOKIE_SECURE = BASE_URL_IS_HTTPS
 SESSION_COOKIE_HTTPONLY = True
-if is_postgres(CONFIG):
-    # Each node has its own local .archivebox_id. Session, CSRF and replay
-    # cookies must follow the shared collection through a load balancer.
-    CONSTANTS.COLLECTION_ID = hashlib.sha256(f"archivebox:{DATABASES['default']['NAME']}:{SECRET_KEY}".encode()).hexdigest()[:8]
+# Keep existing PostgreSQL cookie names and standalone .archivebox_id files.
+# SQLite replicas may mount the same file under completely different names,
+# so only the collection signing key can distinguish their shared cookies.
+_cookie_db = DATABASES["default"]["NAME"] if is_postgres(CONFIG) else None
+if uses_crawl_claims() or _cookie_db is not None:
+    CONSTANTS.COLLECTION_ID = hashlib.sha256(f"archivebox:{_cookie_db or ''}:{SECRET_KEY}".encode()).hexdigest()[:8]
 SESSION_COOKIE_NAME = f"archivebox_sessionid_{CONSTANTS.COLLECTION_ID}"
 CSRF_COOKIE_NAME = f"archivebox_csrftoken_{CONSTANTS.COLLECTION_ID}"
 # Auth cookies are intentionally scoped to the exact host that set them so

@@ -282,15 +282,38 @@
   width: 13px;
   height: 13px;
 }
+.webhooks #sort-plugin {
+  background: none;
+  border: 0;
+  padding: 0;
+  text-transform: inherit;
+  letter-spacing: inherit;
+}
+.webhooks #sort-plugin::after {
+  content: " ↕";
+}
+.webhooks [aria-sort="ascending"] #sort-plugin::after {
+  content: " ↑";
+}
+.webhooks [aria-sort="descending"] #sort-plugin::after {
+  content: " ↓";
+}
+.webhooks .plugin-owner {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  vertical-align: middle;
+}
+.webhooks .plugin-owner span {
+  display: inline-flex;
+}
+.webhooks a.plugin-owner:hover .plugin-name {
+  text-decoration: underline;
+}
 .webhooks .event-cell {
   font-size: 11px;
   line-height: 1.6;
   white-space: nowrap;
-}
-.webhooks .event-cell span {
-  display: block;
-  color: var(--quiet);
-  font-size: 10px;
 }
 .webhooks .delivery {
   white-space: nowrap;
@@ -355,7 +378,7 @@
   position: fixed;
   right: 0;
   top: var(--webhook-top, 124px);
-  bottom: 0;
+  bottom: var(--progress-monitor-height, 0px);
   width: 480px;
   background: #fff;
   border-left: 1px solid #d8dfe5;
@@ -572,7 +595,7 @@
 }
 .webhooks .preview {
   border-top: 1px solid var(--line);
-  margin: 18px -18px -24px;
+  margin: 18px -18px 0;
   background: #f8fafb;
   padding: 12px 18px 18px;
 }
@@ -585,6 +608,8 @@
   margin-bottom: 8px;
 }
 .webhooks .preview table {
+  table-layout: fixed;
+  overflow-wrap: anywhere;
   font-size: 11px;
 }
 .webhooks .preview th {
@@ -593,6 +618,7 @@
 }
 .webhooks .preview th:first-child,
 .webhooks .preview td:first-child {
+  width: 52%;
   padding-left: 0;
 }
 .webhooks .preview td {
@@ -683,7 +709,7 @@
     margin-right: -12px;
   }
   .webhooks .preview {
-    margin: 18px -12px -20px;
+    margin: 18px -12px 0;
     padding: 12px;
   }
   .webhooks .action-row {
@@ -692,8 +718,34 @@
   .webhooks .action-inputs {
     padding-left: 0;
   }
+  /* Keep the event beside the scope even when a rule has a long name. */
   .webhooks .webhooks-table {
-    min-width: 560px;
+    min-width: 0;
+    table-layout: fixed;
+  }
+  .webhooks .webhooks-table :is(th, td) {
+    padding-inline: 6px;
+  }
+  .webhooks .webhooks-table th:first-child,
+  .webhooks .webhooks-table th:last-child {
+    width: 40px;
+  }
+  .webhooks .webhooks-table th:nth-child(4) {
+    width: 88px;
+  }
+  .webhooks .webhooks-table th.plugin-column {
+    width: 72px;
+  }
+  .webhooks a.plugin-owner .plugin-name,
+  .webhooks .plugin-owner img {
+    display: none;
+  }
+  .webhooks .plugin-owner {
+    font-size: 11px;
+  }
+  .webhooks .webhooks-table :is(.webhook-name, .scope-label, .event-cell) {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .webhooks .pagebar .btn {
     font-size: 11px;
@@ -803,7 +855,7 @@
 }
 .webhooks .event-arguments {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
 }
 .webhooks .event-arguments .field {
@@ -1089,4 +1141,31 @@ body.webhook-page #content > h1 {
 .webhooks .activity-table pre {
   white-space: pre-wrap;
   max-width: 50vw;
+}
+
+.webhooks .rule-run {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.webhooks #save-options {
+  width: 106px;
+  cursor: pointer;
+}
+.webhooks #save-options option {
+  color: var(--ink);
+  background: white;
+}
+.webhooks .rule-run {
+  background: white;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line);
+}
+.webhooks .rule-run > div {
+  flex: 1 1 250px;
+  overflow-wrap: anywhere;
+}
+.webhooks .rule-run .badge {
+  margin-left: 6px;
 }

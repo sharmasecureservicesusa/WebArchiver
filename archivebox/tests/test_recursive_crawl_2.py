@@ -30,6 +30,8 @@ pytestmark = pytest.mark.django_db(transaction=True)
 def assert_explained_serial_admission(stderr, crawl_id, starts):
     """Require a measured reason for launching serially with two captures due."""
     pressure_reason = r"(?:(?:cpu|memory|io) stalls|cpu quota throttling)"
+    io_scope = r"io_psi_scope=(?:nearest_cgroup|ancestor_cgroup|host)"
+    io_interval = r"(?: io_full_delta_us=\d+ io_full_interval_us=\d+)?"
     pressure_times = [
         datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc)
         for source, suffix in (
@@ -38,11 +40,14 @@ def assert_explained_serial_admission(stderr, crawl_id, starts):
         )
         for stamp in re.findall(
             rf"\[([^]\n]+)\] WARNING archivebox.workers.{source} Capture admission deferred for crawl {re.escape(crawl_id)}: "
-            rf"{pressure_reason}(?:, {pressure_reason})*{suffix}$",
+            rf"{pressure_reason}(?:, {pressure_reason})*(?:; {io_scope} io_full_avg10=\d+\.\d+{io_interval})?{suffix}$",
             stderr,
             re.M,
         )
     ]
+    # A slot check can find an empty queue, even twice in the same second
+    # as the last launch. Use the runner's interleaved hook starts to keep
+    # only the last check before each launch and discard trailing polls.
     decisions = [
         (
             datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc),
@@ -54,15 +59,18 @@ def assert_explained_serial_admission(stderr, crawl_id, starts):
             parallel,
             io_avg,
         )
+        for before_hook in re.split(r"^\[STARTED\] Snapshot ", stderr, flags=re.M)[:-1]
         for stamp, adaptive, active, slots, cost, available, parallel, io_avg in re.findall(
             r"\[([^]\n]+)\] INFO archivebox.workers.resource_admission Snapshot admission decision: "
             r"configured=3 adaptive=(\d+) active=(\d+) slots=(\d+) observed_cost=(\d+) available=(\d+) "
             r"active_memory=(?:None|\d+) parallel_available=(None|\d+) pressure=(?:none|"
-            r"io stalls io_psi_scope=(?:nearest_cgroup|ancestor_cgroup|host) io_full_avg10=(\d+\.\d+)"
-            r"(?: io_full_delta_us=\d+ io_full_interval_us=\d+)?)$",
-            stderr,
+            rf"io stalls {io_scope} io_full_avg10=(\d+\.\d+){io_interval})$",
+            before_hook,
             re.M,
-        )
+        )[-1:]
+        # A refill poll can run in the same second as a new capture.
+        # A zero-slot decision cannot have launched any of its hooks.
+        if int(slots) > 0
     ]
     assert starts and decisions, stderr
     # The CLI log only has whole seconds. Start with the final capture so a
@@ -95,7 +103,7 @@ def test_direct_url_crawl_measures_first_snapshot_before_parallel_admission(
     recursive_test_site,
     cached_abxpkg_lib_dir,
 ):
-    """A real three-URL capture must not launch all Chrome hook trees at once."""
+    """urls-one-by-one measures the first capture before admitting the next two."""
     urls = [recursive_test_site["root_url"], *recursive_test_site["child_urls"][:2]]
     env = os.environ.copy()
     env.update(
@@ -108,6 +116,7 @@ def test_direct_url_crawl_measures_first_snapshot_before_parallel_admission(
             "CHROME_HEADLESS": "true",
             "CHROME_SANDBOX": "false",
             "CHROME_ISOLATION": "crawl",
+            "CRAWL_ALGORITHM": "urls-one-by-one",
             "CRAWL_MAX_CONCURRENT_SNAPSHOTS": "3",
             "TIMEOUT": "90",
         },
@@ -159,7 +168,8 @@ def test_direct_url_crawl_measures_first_snapshot_before_parallel_admission(
         # for two after reserving RAM for HTTP. The scheduler-yield test
         # separately requires overlap; unexplained serialization fails here.
         starts = [min(start for sid, start, _end in later_intervals if sid == snapshot.id) for snapshot in snapshots[1:]]
-        assert_explained_serial_admission(result.stderr, str(crawl.id), starts)
+        (runner_log,) = (initialized_archive / "logs").glob("worker_runner_add_*.log")
+        assert_explained_serial_admission(runner_log.read_text(), str(crawl.id), starts)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -287,7 +297,8 @@ def test_parallel_capture_growth_is_not_reused_as_one_snapshot_cost(heavy_overla
     assert ArchiveResult.objects.filter(snapshot=next_snapshot, plugin="parse_txt_urls", status="succeeded").count() == 1
 
 
-def test_parser_queues_links_from_disk_without_duplicate_stdout_events():
+@pytest.mark.parametrize("algorithm", ["urls-one-by-one", "urls-all-at-once"])
+def test_parser_queues_links_once_with_or_without_streaming(algorithm):
     import json
 
     from abx_dl.events import ProcessStdoutEvent
@@ -295,7 +306,7 @@ def test_parser_queues_links_from_disk_without_duplicate_stdout_events():
     crawl = Crawl.objects.create(
         urls="https://archivebox.io/",
         max_depth=1,
-        config={"PLUGINS": "parse_txt_urls"},
+        config={"PLUGINS": "parse_txt_urls", "CRAWL_ALGORITHM": algorithm},
         created_by_id=get_or_create_system_user_pk(),
     )
     root = Snapshot.objects.create(crawl=crawl, url=crawl.urls)
@@ -312,5 +323,13 @@ def test_parser_queues_links_from_disk_without_duplicate_stdout_events():
     assert result.status == ArchiveResult.StatusChoices.SUCCEEDED
     log = [json.loads(line) for line in result.process.stdout.splitlines() if line.startswith("{")]
     assert {record["url"] for record in log if record["type"] == "Snapshot"} == links
-    assert set(Snapshot.objects.filter(crawl=crawl, parent_snapshot=root, depth=1).values_list("url", flat=True)) == links
-    assert [json.loads(line)["type"] for line in streamed if line.startswith("{")] == ["ArchiveResult"]
+    children = Snapshot.objects.filter(crawl=crawl, parent_snapshot=root, depth=1).values_list("url", flat=True)
+    assert sorted(children) == sorted(links)
+    # Both modes save the full output. Only urls-all-at-once also projects
+    # each link as it arrives, before the final manifest is consumed.
+    events = [json.loads(line) for line in streamed if line.startswith("{")]
+    if algorithm == "urls-one-by-one":
+        assert [event["type"] for event in events] == ["ArchiveResult"]
+    else:
+        assert [event["type"] for event in events] == ["Snapshot", "Snapshot", "ArchiveResult"]
+        assert {event["url"] for event in events[:-1]} == links

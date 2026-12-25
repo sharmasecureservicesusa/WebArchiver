@@ -4,6 +4,7 @@ from heapq import nlargest, nsmallest
 import logging
 from operator import itemgetter
 from threading import Thread
+from time import monotonic
 from urllib.parse import urlencode, urlsplit
 
 from django.contrib import messages
@@ -28,7 +29,8 @@ from .scope import crawl_site_scope, normalize_site_scope
 from archivebox.core.admin_site import archivebox_admin
 from archivebox.core.list_results_util import favicon_results, snapshot_favicon_data
 from archivebox.core.models import Snapshot
-from archivebox.core.domain_grouping import domain_key_from_url, domain_row_data
+from archivebox.core.domain_grouping import domain_key_from_url, domain_row_data, domains_with_nested_suffixes
+from archivebox.misc.paginators import snapshot_page_count
 from archivebox.progressmonitor.collection import _refresh_lock
 from archivebox.core.permissions import PERMISSIONS_PUBLIC, get_snapshot_permissions
 from archivebox.core.routes_util import build_original_url, build_snapshot_detail_url, build_snapshot_export_urls, is_snapshot_subdomain
@@ -261,24 +263,34 @@ def index(request):
             for pk, name in Persona.objects.filter(pk__in=persona_ids).values_list("pk", "name")
         }
         config = get_request_config(request)
+        # Fresh complete samples already contain the linked scope's count.
+        # Check truncated groups, nested public suffixes and cached summaries
+        # only. Limit optional work across the page even for 50 large groups.
+        cached = not parent and field != "domain" and not filters and not connection.in_atomic_block
+        deadline = monotonic() + 0.2
         for row in domains:
             row.update(domain_row_data(row["domain"], parent=parent))
             latest = captures[str(row["newest_id"])]
             earliest = captures[str(row["oldest_id"])]
             root = captures[str(row["root_id"])]
-            try:
-                matches = snapshots.filter_by_domain(row["scope"])
-            except ValueError:
-                # Match the legacy-host fallback used by domain_page_summary.
-                matches = snapshots.filter(reversed_domain=domain_key_from_url(root.url))
-            # Counts use the domain index even when other metadata is sampled
-            # or cached. Keep the number identical to the linked snapshot scope.
-            row["snapshot_count"] = matches.count()
+            nested = not parent and row["scope"].startswith("*.") and row["domain"].split(":")[0] in domains_with_nested_suffixes()
+            if cached or nested or row.get("totals_limited"):
+                try:
+                    matches = snapshots.filter_by_domain(row["scope"])
+                except ValueError:
+                    # Match the legacy-host fallback used by domain_page_summary.
+                    matches = snapshots.filter(reversed_domain=domain_key_from_url(root.url))
+                remaining = int((deadline - monotonic()) * 1000)
+                total = snapshot_page_count(matches, milliseconds=remaining) if remaining > 0 else None
+                if total is not None:
+                    row["snapshot_count"] = total
+                elif nested or row.get("totals_limited"):
+                    row["snapshot_count"] = f"{row['snapshot_count']}+"
             row_filters = filters.copy()
             row_filters.appendlist("domain", row["scope"])
             snapshot_url = reverse("admin:core_snapshot_changelist") + "?" + row_filters.urlencode()
             original = urlsplit(root.url)
-            domain_url = build_snapshot_detail_url(root.archive_path_from_db, request=request) + "?header=collapsed"
+            domain_url = build_snapshot_detail_url(root, request=request) + "?header=collapsed"
             # Original-domain replay already rewrites saved links without changing
             # capture bytes. Private captures keep the trusted detail-page auth flow.
             if (
@@ -316,8 +328,8 @@ def index(request):
                         (personas[pk] for pk in row.get("persona_ids", ()) if pk in personas),
                         key=lambda item: item["name"].casefold(),
                     ),
-                    "oldest_url": build_snapshot_detail_url(earliest.archive_path_from_db, request=request),
-                    "newest_url": build_snapshot_detail_url(latest.archive_path_from_db, request=request),
+                    "oldest_url": build_snapshot_detail_url(earliest, request=request),
+                    "newest_url": build_snapshot_detail_url(latest, request=request),
                     "favicon": favicon,
                 },
             )

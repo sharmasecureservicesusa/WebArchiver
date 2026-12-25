@@ -69,6 +69,17 @@ def test_url_rule_composer_uses_crawl_filter_semantics(initialized_archive):
         assert [row["allowed"] for row in result["results"]] == [True, False, True, False]
         assert result["results"][1]["reason"] == "denylist"
         assert result["results"][1]["deny_matches"] == ["/Blocked"]
+        result = post(
+            denylist="/extra$",
+            urls="https://x.com/intent/like?tweet_id=123\nhttps://archivebox.io/extra\nhttps://archivebox.io/",
+        )
+        assert [row["allowed"] for row in result["results"]] == [False, False, True]
+        result = post(
+            default_denylist="cdn.archivebox.io",
+            denylist="/extra$",
+            urls="https://cdn.archivebox.io/\nhttps://archivebox.io/extra",
+        )
+        assert [row["allowed"] for row in result["results"]] == [False, False]
         assert post(allowlist="", denylist="", urls="https://elsewhere.test/")["results"][0]["allowed"] is True
         assert post(allowlist="[", denylist="", urls="https://example.com/")["errors"][0]["field"] == "allowlist"
         assert post(allowlist="*.example.com", denylist="", urls="https://a.example.com/")["errors"] == []
@@ -105,7 +116,9 @@ def test_url_rule_composer_uses_crawl_filter_semantics(initialized_archive):
                 "manage",
                 "shell",
                 "-c",
-                "from django.contrib.auth import get_user_model; get_user_model().objects.create_user(username='rules-staff', password='rules-password', is_staff=True)",
+                "from django.contrib.auth.models import User, Permission; "
+                "user = User.objects.create_user(username='rules-staff', password='rules-password', is_staff=True); "
+                "user.user_permissions.add(Permission.objects.get(content_type__app_label='crawls', codename='add_crawl'))",
             ],
             cwd=root,
             timeout=60,
@@ -120,6 +133,7 @@ def test_url_rule_composer_uses_crawl_filter_semantics(initialized_archive):
         )
         assert logged_in.status_code == 302
         staff_page = anonymous.get(f"http://127.0.0.1:{port}/add/", headers={"Host": host}, timeout=10)
+        assert staff_page.status_code == 200
         staff_csrf = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', staff_page.text).group(1)
         forbidden = anonymous.post(
             endpoint,
@@ -154,6 +168,10 @@ def test_add_rule_composer_and_concurrency_save_existing_values(initialized_arch
             page.get_by_label("Password:", exact=True).fill("testpass123")
             page.get_by_role("button", name="Log in", exact=True).click()
             page.goto(base + "/add/")
+            reply = "https://news.ycombinator.com/reply?id=43113050"
+            page.locator('[name="url"]').fill(f"{reply}\nhttps://news.ycombinator.com/item?id=43113050")
+            expect(page.locator(".detected-url-denied .detected-url-value")).to_have_text(reply)
+            expect(page.locator(".detected-url-denied button")).to_have_count(0)
             page.locator('[name="url"]').fill("https://example.com/docs/article")
             save = page.get_by_role("button", name="Quick Save", exact=True)
             import_urls = page.get_by_role("button", name="Bulk Import", exact=True)
@@ -246,6 +264,57 @@ def test_add_rule_composer_and_concurrency_save_existing_values(initialized_arch
             expect(limits).to_have_js_property("open", True)
             deny.locator(":scope > summary").click()
             expect(deny.locator(".config-rule-builder")).to_be_visible()
+            persona = page.locator('[name="persona"]')
+            persona.select_option("Anonymous")
+            expect(deny.locator('[role="switch"][aria-checked="true"]')).to_have_count(16)
+            expect(deny.get_by_role("switch", name="Gmail", exact=True)).to_be_checked()
+            persona.select_option("Default")
+            expect(deny.locator('[role="switch"][aria-checked="true"]')).to_have_count(0)
+            deny.get_by_role("button", name="Use defaults (16)").click()
+            expect(deny.locator('[role="switch"][aria-checked="true"]')).to_have_count(16)
+            expect(deny.get_by_role("switch", name="Banking & payments")).to_be_checked()
+            search = deny.get_by_role("searchbox")
+            expect(deny.locator('.config-preset-list a[target="_blank"]')).to_have_count(31)
+            search.fill("mail.google.com")
+            source = deny.locator(".config-preset-list a:visible")
+            expect(source).to_have_count(1)
+            expect(source).to_contain_text("4 sites · mail.google.com")
+            expect(source).to_have_attribute(
+                "href",
+                re.compile(r"^https://github\.com/ArchiveBox/archivebox-browser-extension/blob/[^/]+/src/lib/urlPresets\.ts#L\d+"),
+            )
+            expect(deny.get_by_role("switch", name="Gmail")).to_be_visible()
+            source.hover()
+            expect(source).to_have_css("text-decoration-line", "underline")
+            search.click()
+            page.keyboard.press("Tab")
+            page.keyboard.press("Tab")
+            expect(source).to_be_focused()
+            expect(source).to_have_css("text-decoration-line", "none")
+            search.fill("")
+            allow.locator(":scope > summary").click()
+            allow.get_by_role("button", name="Use defaults (4)").click()
+            expect(allow.locator(".config-rule-raw")).to_have_value("preset:wikipedia\npreset:github\npreset:hackerNews\npreset:archive")
+            page.locator('[name="url"]').fill(
+                "https://github.com/ArchiveBox/ArchiveBox\nhttps://mail.google.com/mail/u/0/\nhttps://arxiv.org/",
+            )
+            expect(page.locator(".detected-url-allowlisted .detected-url-value")).to_have_text("https://github.com/ArchiveBox/ArchiveBox")
+            expect(page.locator(".detected-url-denied .detected-url-value")).to_have_text("https://mail.google.com/mail/u/0/")
+            expect(page.locator(".detected-url-filtered .detected-url-value")).to_have_text("https://arxiv.org/")
+            for editor in (allow, deny):
+                expect(editor.locator(".config-rule-defaults")).to_have_text(
+                    "Some URLs like (CSS, JS, fonts, etc.) are always automatically excluded, edit the default list in your Persona config",
+                )
+            with page.expect_popup() as popup:
+                deny.get_by_role("link", name="edit the default list in your Persona config", exact=True).click()
+            exclusions = popup.value.locator('.config-url-rules:has([data-config-key="DISCOVERED_URL_DENYLIST"]) [data-rule-regex]')
+            expect(exclusions).to_be_in_viewport()
+            expect(exclusions).to_have_value(re.compile("woff"))
+            popup.value.close()
+            allow.get_by_role("button", name="Clear defaults (4)").click()
+            allow.locator(":scope > summary").click()
+            deny.get_by_role("button", name="Clear defaults (16)").click()
+            page.locator('[name="url"]').fill("https://example.com/docs/article")
             page.set_viewport_size({"width": 375, "height": 812})
             more_depths.click()
             expect(page.locator("#more-depths")).to_be_hidden()
@@ -315,16 +384,14 @@ def test_add_rule_composer_and_concurrency_save_existing_values(initialized_arch
             expect(whole_domain).to_have_attribute("aria-pressed", "false")
             allow.locator(":scope > summary").click()
             expect(allow.locator(".config-rule-builder")).to_be_visible()
-            expect(allow.locator(".config-rule-raw")).to_be_hidden()
+            expect(allow.locator("[data-rule-regex]")).to_be_hidden()
             expect(deny.locator(".config-rule-builder")).to_be_hidden()
-            allow.locator("[data-rule-entries]").fill("example.com")
-            allow.locator("[data-rule-mode]").select_option("subdomains")
-            allow.get_by_role("button", name="Replace rules", exact=True).click()
+            expect(allow.get_by_role("button", name=re.compile("Add rules|Replace rules"))).to_have_count(0)
+            entries = allow.locator("[data-rule-entries]")
+            entries.fill("*.example.com")
             expect(allow.locator(".config-rule-raw")).to_have_value(re.compile(r"^\(\?i:\^https\?://"))
             initial = allow.locator(".config-rule-raw").input_value()
-            allow.locator("[data-rule-entries]").fill("https://example.org/docs")
-            allow.locator("[data-rule-mode]").select_option("descendants")
-            allow.get_by_role("button", name="Add rules", exact=True).click()
+            entries.fill("*.example.com\nhttps://example.org/docs/*")
             expect(allow.locator(".config-rule-raw")).to_have_value(re.compile(r"example\\\.org"))
             allowed_rules = allow.locator(".config-rule-raw").input_value()
             assert allowed_rules.startswith(initial + "\n")
@@ -332,17 +399,17 @@ def test_add_rule_composer_and_concurrency_save_existing_values(initialized_arch
             allow.get_by_role("tab", name="Normal").press("ArrowRight")
             expect(allow.get_by_role("tab", name="Regex")).to_be_focused()
             expect(allow.locator(".config-rule-builder")).to_be_hidden()
-            expect(allow.locator(".config-rule-raw")).to_be_visible()
-            expect(allow.locator(".config-rule-raw")).to_have_value(allowed_rules)
+            expect(allow.locator("[data-rule-regex]")).to_be_visible()
+            expect(allow.locator("[data-rule-regex]")).to_have_value(allowed_rules)
             deny.locator(":scope > summary").click()
             expect(deny.locator(".config-rule-builder")).to_be_visible()
-            expect(deny.locator(".config-rule-raw")).to_be_hidden()
+            expect(deny.locator("[data-rule-regex]")).to_be_hidden()
             deny.get_by_role("tab", name="Regex").click()
-            deny.locator(".config-rule-raw").fill("/blocked")
+            deny.locator("[data-rule-regex]").fill("/blocked")
             expect(page.locator("#filter-summary")).to_have_text("1 hop · 2 scope rules · 1 exclusion")
             deny.locator(":scope > summary").click()
-            expect(deny.locator(".config-rule-raw")).to_be_hidden()
-            expect(allow.locator(".config-rule-raw")).to_be_visible()
+            expect(deny.locator("[data-rule-regex]")).to_be_hidden()
+            expect(allow.locator("[data-rule-regex]")).to_be_visible()
             allow.locator(".config-rule-preview summary").click()
             allow.locator("[data-rule-urls]").fill("https://a.example.com/ok\nhttps://example.com/blocked\nhttps://elsewhere.test/")
             allow.get_by_role("button", name="Test URLs", exact=True).click()
@@ -362,10 +429,10 @@ def test_add_rule_composer_and_concurrency_save_existing_values(initialized_arch
             limit.fill("48")
             expect(canonical_limit).to_have_value("48")
             expect(parallel.locator(".limit-value")).to_have_text("48")
-            assert allow.locator(".config-rule-raw").bounding_box()["height"] < 160
+            assert allow.locator("[data-rule-regex]").bounding_box()["height"] < 160
             allow.get_by_role("tab", name="Normal").click()
-            expect(allow.locator("[data-rule-entries]")).to_have_value("https://example.org/docs")
-            expect(allow.locator(".config-rule-raw")).to_be_hidden()
+            expect(allow.locator("[data-rule-entries]")).to_have_value("*.example.com\nhttps://example.org/docs/*")
+            expect(allow.locator("[data-rule-regex]")).to_be_hidden()
             assert allow.locator("[data-rule-entries]").bounding_box()["height"] < 120
             assert concurrency.bounding_box()["x"] + concurrency.bounding_box()["width"] <= page.viewport_size["width"]
             if artifact_dir := os.environ.get("ABX_SETTINGS_ARTIFACT_DIR"):
@@ -373,6 +440,12 @@ def test_add_rule_composer_and_concurrency_save_existing_values(initialized_arch
                 artifacts.mkdir(parents=True, exist_ok=True)
                 page.get_by_role("heading", name="Add URLs to Your Archive", exact=True).click()
                 page.screenshot(path=str(artifacts / "add.png"), full_page=True)
+            allow.get_by_role("switch", name="Research & papers").click()
+            expect(allow.get_by_role("button", name="Remove Research & papers")).to_be_visible()
+            deny.locator(":scope > summary").click()
+            deny.get_by_role("switch", name="Gmail", exact=True).click()
+            expect(deny.locator(".config-rule-raw")).to_have_value("/blocked\npreset:gmail")
+            expect(deny.locator("[data-rule-regex]")).to_have_value("/blocked")
             # Opening Add and editing its rules never opens the folder picker.
             assert not folder_requests, folder_requests
             page.locator("#more-options > summary").click()
@@ -392,8 +465,8 @@ def test_add_rule_composer_and_concurrency_save_existing_values(initialized_arch
         )
         assert saved.returncode == 0, saved.stdout + saved.stderr
         result = json.loads(saved.stdout.strip().splitlines()[-1])
-        assert result["config"]["URL_ALLOWLIST"] == allowed_rules
-        assert result["config"]["URL_DENYLIST"] == "/blocked"
+        assert result["config"]["URL_ALLOWLIST"] == allowed_rules + "\npreset:research"
+        assert result["config"]["URL_DENYLIST"] == "/blocked\npreset:gmail"
         assert result["config"]["CRAWL_MAX_CONCURRENT_SNAPSHOTS"] == 48
         assert result["status"] == "paused"
     finally:

@@ -10,6 +10,7 @@ from django.http import HttpRequest, HttpResponseRedirect
 from archivebox.misc.serve_static import serve_static
 
 from archivebox.core.admin_site import archivebox_admin
+from archivebox.auth.views import InvitationView, accept_share, shared_folder
 from archivebox.api.webhook_views import legacy_model_redirect
 from archivebox.core.sidebar import sidebar_view
 from archivebox.core.staticfiles import admin_js_catalog, plugin_icon
@@ -30,7 +31,7 @@ from archivebox.search.fields import field_page, suggestions
 from archivebox.search.views import public_snapshot_search_stream_view
 from archivebox.plugins.discovery import get_plugin_apps
 from archivebox.plugins.host import host
-from archivebox.config.rule_views import url_rules_preview
+from archivebox.config.rule_views import persona_exclusions, url_rules_preview
 
 
 def legacy_rules_redirect(request, suffix=""):
@@ -40,10 +41,14 @@ def legacy_rules_redirect(request, suffix=""):
 
 
 urlpatterns = [
+    path("accounts/share/folder/<str:pk>/", shared_folder, name="shared-folder"),
+    path("accounts/share/<str:token>/", accept_share, name="accept-share"),
+    path("accounts/invite/<uidb64>/<token>/", InvitationView.as_view(), name="invitation"),
     path("admin/storage/setup/", include("archivebox.storage.urls")),
     path("admin/core/snapshot/sidebar/", archivebox_admin.admin_view(sidebar_view), name="admin-sidebar"),
     path("public/sidebar/", sidebar_view, {"public": True}, name="public-sidebar"),
     path("admin/machine/url-rules/preview/", url_rules_preview, name="config-url-rules-preview"),
+    path("admin/machine/url-rules/exclusions/", archivebox_admin.admin_view(persona_exclusions), name="config-persona-exclusions"),
     re_path(r"^static/plugin-icons/(?P<plugin>[a-z0-9_]+)/(?P<fingerprint>[a-f0-9]{20})\.svg$", plugin_icon, name="plugin-icon"),
     re_path(r"^static/v/(?P<version>[\w.+-]+)/admin/jsi18n\.js$", admin_js_catalog),
     re_path(r"^static/v/(?P<version>[\w.+-]+)/(?P<path>.*)$", serve_static),
@@ -108,7 +113,6 @@ if settings.ALLAUTH_ENABLED:
 else:
     urlpatterns[:0] = [
         path("accounts/login/", RedirectView.as_view(url="/admin/login/", query_string=True)),
-        path("accounts/logout/", RedirectView.as_view(url="/admin/logout/", query_string=True)),
         path("accounts/", include("django.contrib.auth.urls")),
     ]
 

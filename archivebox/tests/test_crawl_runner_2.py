@@ -38,6 +38,66 @@ def test_pending_snapshots_keep_creation_order_when_timestamps_tie(crawl):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_breadth_first_fills_slots_from_different_hosts_at_the_same_depth(crawl):
+    from django.utils import timezone
+
+    from archivebox.core.models import Snapshot
+    from archivebox.workers.runner import CrawlRunner
+
+    now = timezone.now()
+    # Admission reserves starts across crawls on the same public IP. Keep
+    # these hosts separate from the one-start limits in test_bandwidth_limits.
+    first, second, other, deeper = (
+        Snapshot.objects.create(crawl=crawl, url=url, depth=depth, created_at=now, retry_at=now).pk
+        for url, depth in [
+            ("https://duckdb.org/why_duckdb", 0),
+            ("https://duckdb.org/docs/", 0),
+            ("https://mariadb.org/about/", 0),
+            ("https://www.ruby-lang.org/en/", 1),
+        ]
+    )
+    runner = CrawlRunner(crawl, config_overrides={"CRAWL_ALGORITHM": "urls-all-at-once"})
+    try:
+        runner.load_run_state()
+        assert runner.pending_snapshot_ids([], 2) == [first, other]
+        assert runner.pending_snapshot_ids([first], 1) == [other]
+        assert runner.pending_snapshot_ids([first, other], 1) == [second]
+        assert runner.pending_snapshot_ids([], 4) == [first, other, second, deeper]
+    finally:
+        asyncio.run(runner.bus.destroy(clear=False))
+
+    runner = CrawlRunner(crawl, config_overrides={"CRAWL_ALGORITHM": "urls-one-by-one"})
+    try:
+        runner.load_run_state()
+        assert runner.pending_snapshot_ids([], 2) == [first, second]
+    finally:
+        asyncio.run(runner.bus.destroy(clear=False))
+
+
+@pytest.mark.django_db(transaction=True)
+def test_crawl_setup_includes_pending_snapshot_plugin_selections(crawl):
+    from django.utils import timezone
+
+    from archivebox.core.models import Snapshot
+    from archivebox.plugins.discovery import get_plugin_app
+    from archivebox.workers.runner import CrawlRunner
+
+    crawl.config = {"PLUGINS": "hashes", "CRAWL_ALGORITHM": "urls-all-at-once"}
+    crawl.save()
+    for url, config in zip(crawl.get_urls_list(), [{}, {"PLUGINS": "wget,git"}], strict=True):
+        Snapshot.objects.create(crawl=crawl, url=url, config=config, status="queued", retry_at=timezone.now())
+
+    runner = CrawlRunner(crawl)
+    try:
+        assert len(runner.load_run_state()) == 2
+        assert runner.default_plugins == ["hashes"]
+        assert set(runner.selected_plugins) == {"hashes", "wget", "git"}
+        assert runner.algorithm.initial == max(get_plugin_app(name).MAX_CONCURRENT_SNAPSHOTS for name in ("wget", "git"))
+    finally:
+        asyncio.run(runner.bus.destroy(clear=False))
+
+
+@pytest.mark.django_db(transaction=True)
 def test_database_cancellation_reaches_runner_outside_event_handler(crawl, tmp_path):
     from abx_dl.events import CrawlAbortEvent, CrawlEvent
 
@@ -565,7 +625,7 @@ def test_running_crawl_consumes_explicit_sealed_plugin_requests(cached_abxpkg_li
     requested.refresh_from_db()
     queued.refresh_from_db()
     assert requested.status == Snapshot.StatusChoices.SEALED
-    assert requested.downloaded_at == downloaded_at
+    assert requested.downloaded_at > downloaded_at
     assert requested.retry_at is None
     assert "RETRY_PLUGINS" not in requested.config
     assert preserved.read_text() == "Already archived bytes must survive the requested hash run.\n"

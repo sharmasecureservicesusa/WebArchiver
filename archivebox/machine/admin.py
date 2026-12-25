@@ -8,7 +8,7 @@ from django import forms
 from django.contrib import admin, messages
 from django.contrib.admin.options import IncorrectLookupParameters
 from django.contrib.admin.views.main import ChangeList
-from django.db import DatabaseError
+from django.db import DatabaseError, transaction
 from django.db.models import DurationField, ExpressionWrapper, F, Prefetch
 from django.db.models.functions import Coalesce, Now
 from django.shortcuts import redirect
@@ -18,6 +18,7 @@ from django.utils.functional import SimpleLazyObject
 from django.utils.html import format_html
 from django_object_actions import action
 
+from archivebox.core.admin_permissions import SuperuserAdminMixin
 from archivebox.base_models.admin import BaseModelAdmin, ConfigEditorMixin, related_preview
 from archivebox.machine.env_util import env_to_dotenv_text
 from archivebox.machine.forms import MachineAdminForm
@@ -77,7 +78,7 @@ def _format_process_duration_seconds(started_at, ended_at) -> str:
     return f"{int(seconds)}s"
 
 
-class MachineModelAdmin(BaseModelAdmin):
+class MachineModelAdmin(SuperuserAdminMixin, BaseModelAdmin):
     def get_form(self, request, obj=None, change=False, **kwargs):
         form = super().get_form(request, obj, change=change, **kwargs)
         # Preserve Django's date/time parsing and calendar controls while
@@ -144,8 +145,9 @@ class MachineModelAdmin(BaseModelAdmin):
 
 
 class MachineAdmin(ConfigEditorMixin, MachineModelAdmin):
+    # Editing host configuration or browser state requires machine administrator access.
     def change_view(self, request, object_id, form_url="", extra_context=None):
-        if request.method == "GET" and self.has_change_permission(request):
+        if request.method == "GET" and not getattr(request, "migration_warning", "") and self.has_change_permission(request):
             from archivebox.config.collection import sync_machine_and_file
 
             # A load-balanced request may edit a peer. Only reconcile the
@@ -209,6 +211,14 @@ class MachineAdmin(ConfigEditorMixin, MachineModelAdmin):
     )
 
     def response_change(self, request, obj):
+        local = getattr(request, "_archivebox_config_machine", None)
+        if local and obj == local and not (local.config or {}).get("ALLAUTH_ENABLED") and (obj.config or {}).get("ALLAUTH_ENABLED") is True:
+            from threading import Thread
+            from archivebox.workers.supervisord_util import enable_allauth
+
+            # The new workers need the committed config. Let the save redirect finish during setup.
+            transaction.on_commit(Thread(target=enable_allauth).start, robust=True)
+
         # The wizard stages access settings in the Machine form. Only leave
         # the review screen after Django validates and saves those changes.
         if "_storage" in request.POST and request.user.is_superuser:
@@ -312,7 +322,7 @@ class MachineAdmin(ConfigEditorMixin, MachineModelAdmin):
         )
 
 
-class NetworkInterfaceAdmin(BaseModelAdmin):
+class NetworkInterfaceAdmin(SuperuserAdminMixin, BaseModelAdmin):
     list_display = (
         "id",
         "created_at",

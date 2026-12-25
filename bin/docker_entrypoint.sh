@@ -31,7 +31,6 @@ export ABXPKG_LIB_DIR="${ABXPKG_LIB_DIR:-/opt/archivebox/lib}"
 export ARCHIVEBOX_USER="${ARCHIVEBOX_USER:-archivebox}"
 export PERSONAS_DIR="${PERSONAS_DIR:-$DATA_DIR/personas}"
 export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$ABXPKG_LIB_DIR/playwright/cache}"
-export ABXPKG_ENV_ROOT="${ABXPKG_ENV_ROOT:-$TMP_DIR/env}"
 # Docker expands ENV at build time. Relocate its defaults with TMP_DIR,
 # while keeping explicit home and XDG mounts intact.
 if [[ "${HOME:-}" == /tmp/archivebox/home ]]; then HOME="$TMP_DIR/home"; fi
@@ -248,10 +247,12 @@ fi
 ensure_file_owner "$DATA_DIR/index.sqlite3"
 # SQLite may have committed pages in journals left by the previous UID, including
 # files inherited from the image. Preserve those files and change only their owner.
-for journal_file in "$DATA_DIR/index.sqlite3"{-wal,-shm,-journal}; do
+# The migration lock now lives next to SQLite and survives PUID changes.
+# Preserve its inode so an existing lock continues to protect this database.
+for journal_file in "$DATA_DIR/index.sqlite3"{-wal,-shm,-journal} "$DATA_DIR/migrate.lock"; do
     [[ -e "$journal_file" || -L "$journal_file" ]] || continue
     if [[ -L "$journal_file" || ! -f "$journal_file" ]]; then
-        printf '[X] Error: SQLite journal must be a regular file, not a symlink: %s\n' "$journal_file" >&2
+        printf '[X] Error: SQLite journal or migration lock must be a regular file: %s\n' "$journal_file" >&2
         exit 3
     fi
     if ! paths_are_accessible file "$journal_file"; then
@@ -315,6 +316,11 @@ ensure_runtime_tmp_tree
 ensure_dir "$ABXPKG_LIB_DIR" optional
 ensure_dir "$ABXPKG_LIB_DIR/env" optional
 ensure_dir "$ABXPKG_LIB_DIR/env/bin" optional
+# Use the plans baked by archivebox install. An unconditional scratch root
+# hides them from abxpkg even on a normal writable Docker filesystem.
+if [[ -z "${ABXPKG_ENV_ROOT:-}" ]] && ! paths_are_accessible dir "$ABXPKG_LIB_DIR/env" "$ABXPKG_LIB_DIR/env/bin"; then
+    export ABXPKG_ENV_ROOT="$TMP_DIR/env"
+fi
 # abxpkg writes small derived.env projections per provider and package. Repair
 # only those directories and files; package/cache contents can be large.
 for provider_dir in "$ABXPKG_LIB_DIR"/*; do

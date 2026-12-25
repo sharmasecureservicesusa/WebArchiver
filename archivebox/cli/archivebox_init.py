@@ -35,7 +35,7 @@ def init(force: bool = False, quick: bool = False, install: bool = False) -> Non
     from archivebox.config.common import get_config
     from archivebox.config.collection import write_config_file
     from archivebox.misc.db import apply_migrations, database_exists, ensure_database_ready, load_db_secret
-    from archivebox.misc.checks import check_migrations
+    from archivebox.misc.checks import check_migrations, migration_notice
 
     config = get_config()
 
@@ -107,7 +107,8 @@ def init(force: bool = False, quick: bool = False, install: bool = False) -> Non
     try:
         check_migrations(blocking=True, auto_apply=False)
 
-        for migration_line in apply_migrations(CONSTANTS.DATA_DIR):
+        # Stream Django's migration names as they run in redirected logs.
+        for migration_line in apply_migrations(CONSTANTS.DATA_DIR, stdout=sys.stdout, stderr=sys.stderr):
             sys.stdout.write(f"    {migration_line}\n")
     finally:
         if previous_wants_init is None:
@@ -122,8 +123,10 @@ def init(force: bool = False, quick: bool = False, install: bool = False) -> Non
 
     from archivebox.personas.models import Persona
 
-    # Initialize here, not when /add/ is rendered: a GET must not create profiles.
-    Persona.get_or_create_default().ensure_dirs()
+    # Migrations own the editable rows. Each machine only needs to prepare
+    # its local browser directories for a profile that still exists.
+    if persona := Persona.find_named("Default"):
+        persona.ensure_dirs()
 
     from archivebox.misc.db import database_display_location, is_postgres
 
@@ -132,10 +135,10 @@ def init(force: bool = False, quick: bool = False, install: bool = False) -> Non
     if is_postgres():
         print(f"    √ {database_display_location()}")
     else:
-        print(f"    √ {_display_data_path(CONSTANTS.DATABASE_FILE, CONSTANTS.DATA_DIR)}")
+        print(f"    √ {_display_data_path(Path(config.DATABASE_NAME), CONSTANTS.DATA_DIR)}")
 
     print()
-    print("[dodger_blue3][*] Checking links from indexes and archive folders (safe to Ctrl+C)...[/dodger_blue3]")
+    print("[dodger_blue3][*] Checking the database index...[/dodger_blue3]")
 
     from archivebox.core.models import Snapshot
 
@@ -145,10 +148,15 @@ def init(force: bool = False, quick: bool = False, install: bool = False) -> Non
         snapshot_count = Snapshot.objects.count()
         print(f"    √ Loaded {snapshot_count} links from existing main index.")
 
-    print("    > Skipping orphan snapshot import during init.")
-    print()
-    print("    [violet]Hint:[/violet] To import orphaned snapshot directories and reconcile filesystem state, run:")
-    print("        archivebox update --rescan --migrate-only")
+    notice = migration_notice()
+    click.echo(notice["summary"])
+    click.echo(notice["layouts"])
+    if notice["pending"]:
+        click.echo(notice["action"])
+        if notice["command"]:
+            click.echo(notice["command"])
+    else:
+        click.echo("To discover unregistered folders, run archivebox update --rescan --migrate-only.")
 
     print("\n[green]----------------------------------------------------------------------[/green]")
 

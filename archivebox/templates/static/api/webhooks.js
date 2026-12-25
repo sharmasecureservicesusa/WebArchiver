@@ -27,6 +27,7 @@
     disable_plugin: "Disable plugin",
     enable_plugin: "Enable plugin",
     set_config: "Set configuration",
+    append_config: "Append to configuration",
     add_tags: "Add tags",
     remove_tags: "Remove tags",
     move_folder: "Move to folder",
@@ -40,7 +41,7 @@
   };
   let hooks = initial.hooks.map(editorWebhook),
     current = null;
-  async function post(path, data) {
+  async function post(path, data, signal) {
     const response = await fetch(baseURL + path, {
       method: "POST",
       headers: {
@@ -48,6 +49,7 @@
         "X-CSRFToken": root.querySelector('[name="csrfmiddlewaretoken"]').value,
       },
       body: JSON.stringify(data),
+      signal,
     });
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
@@ -62,7 +64,6 @@
     return {
       ...hook,
       query: search?.query || "",
-      periodic: !!search?.periodic,
       actions: hook.actions.slice(search ? 1 : 0).flatMap((action) => {
         const { type } = action;
         if (type === "disable_plugins" || type === "enable_plugins")
@@ -73,7 +74,7 @@
         if (type === "config_overrides")
           return Object.entries(action.config_overrides).map(
             ([key, value]) => ({
-              type: "set_config",
+              type: action.append ? "append_config" : "set_config",
               key,
               value:
                 typeof value === "object"
@@ -140,7 +141,7 @@
 
   function setDirty() {
     $("save-state").textContent = "Unsaved";
-    $("preview").hidden = true;
+    schedulePreview();
   }
   function toast(text) {
     $("toast").textContent = text;
@@ -148,14 +149,25 @@
     clearTimeout(window.toastTimer);
     window.toastTimer = setTimeout(() => ($("toast").hidden = true), 2400);
   }
+  const pluginLabel = (hook) => hook.plugin || (hook.is_default ? "Defaults" : "");
   function renderList() {
     const term = $("search").value.toLowerCase();
     const visible = hooks.filter(
       (h) =>
-        h.name.toLowerCase().includes(term) &&
+        `${h.name} ${pluginLabel(h)}`.toLowerCase().includes(term) &&
         ($("filter").value === "all" ||
           h.actions.some((a) => a.type === "http_request")),
     );
+    // Sort the filtered copy so clearing the sort restores the original
+    // rule order. Unowned rows stay last in either direction.
+    const order = $("sort-plugin").closest("th").ariaSort;
+    if (order !== "none") {
+      visible.sort((a, b) => {
+        const left = pluginLabel(a), right = pluginLabel(b);
+        if (!left || !right) return Number(!!right) - Number(!!left);
+        return left.localeCompare(right) * (order === "ascending" ? 1 : -1);
+      });
+    }
     $("hook-rows").innerHTML = visible
       .map((h) => {
         const e = eventOf(h),
@@ -170,15 +182,15 @@
           h.id,
         )}"></button></td><td><button class="webhook-name" style="border:0;background:none;padding:0;text-align:left;font:inherit;font-weight:550">${esc(
           h.name,
-        )}</button><span class="scope-label">${
+        )}</button><span class="scope-label">${esc(modelIcon(h.ref))} ${esc(modelName(h.ref))}${
           f
             ? icons("folder") + esc(f.name)
             : tag || relationship
               ? icons("plus") + esc(tag || relationship.name)
-              : esc(modelIcon(h.ref)) + " " + esc(modelName(h.ref))
-        }</span></td><td class="event-cell">${esc(e.label)}<span>${esc(
-          modelName(h.ref),
-        )}${h.periodic ? " · Periodic" : ""}</span></td><td class="delivery-column delivery">${
+              : ""
+        }</span></td><td class="plugin-column">${
+          h.plugin ? $("rule-plugin-" + h.plugin).innerHTML : h.is_default ? $("rule-default").innerHTML : ""
+        }</td><td class="event-cell">${esc(e.label)}</td><td class="delivery-column delivery">${
           h.actions.length
         } action${h.actions.length === 1 ? "" : "s"}${
           h.actions.some((a) => a.type === "http_request") ? " · HTTP" : ""
@@ -212,14 +224,13 @@
       .join("");
   }
   function canSearch(hook) {
-    return modelName(hook.ref) === "Snapshot" && ["UPDATE", "CAPTURE_COMPLETED"].includes(hook.signal);
+    return modelName(hook.ref) === "Snapshot" && ["UPDATE", "CAPTURE_COMPLETED", "PERIODIC"].includes(hook.signal);
   }
   function fillScope() {
     const e = eventOf(current);
     $("match-fields").hidden = !canSearch(current);
-    $("match-query").setCustomValidity("");
     $("match-query").value = current.query || "";
-    $("periodic").checked = !!current.periodic;
+    $("match-query").dispatchEvent(new Event("archivebox:load"));
     const previous = window.jQuery($("scope"));
     if (previous.data("select2")) previous.select2("destroy");
     // Each event owns its control. A pending folder lookup from a previous
@@ -323,15 +334,14 @@
         )}</textarea></details><details><summary>Body</summary><textarea aria-label="Request body" class="http-body mono" rows="3">${esc(a.body === undefined || a.body === null ? "" : JSON.stringify(a.body, null, 2))}</textarea></details>` +
         authenticationFields()
       );
-    if (a.type === "set_config")
-      return (
-        selectHTML(
-          initial.config_fields.map((x) => [x, x]),
-          a.key,
-          "Configuration key",
-          "config-key",
-        ) + `<input aria-label="Configuration value" value="${esc(a.value)}">`
-      );
+    if (a.type === "set_config" || a.type === "append_config") {
+      const fields = a.type === "append_config" ? initial.append_fields : initial.config_fields;
+      const key = selectHTML(fields.map((x) => [x, x]), a.key, "Configuration key", "config-key");
+      // Single-line inputs silently strip newlines when the editor reopens.
+      if (initial.append_fields.includes(a.key))
+        return `<div style="display:grid;gap:7px;width:100%">${key}<textarea class="mono" rows="4" spellcheck="false" aria-label="Configuration value">${esc(a.value)}</textarea></div>`;
+      return key + `<input aria-label="Configuration value" value="${esc(a.value)}">`;
+    }
     if (a.type.endsWith("_plugin"))
       return selectHTML(
         initial.plugins.map((x) => [x, x === "ytdlp" ? "yt-dlp" : x]),
@@ -368,6 +378,7 @@
             (modelName(current.ref) === "Crawl" &&
               [
                 "set_config",
+                "append_config",
                 "set_depth",
                 "disable_plugin",
                 "enable_plugin",
@@ -488,11 +499,14 @@
     renderActions();
     renderList();
     document.querySelector(".editor-body").scrollTop = 0;
+    schedulePreview(true);
   }
   function closeEditor() {
     $("editor").hidden = true;
     $("workspace").classList.add("full");
     current = null;
+    clearTimeout(previewTimer);
+    previewRequest?.abort();
     renderList();
   }
   $("object-type").innerHTML = models
@@ -508,7 +522,7 @@
           `<tr><td>${icons(e.icon)} ${
             esc(e.label)
           }</td><td>${esc(emoji)} ${esc(model)}</td><td>${
-            e.blocking
+            e.key === "PERIODIC" ? "Periodic" : e.blocking
               ? "Blocking"
               : e.membership || e.tag
                 ? "On membership change"
@@ -518,6 +532,7 @@
     )
     .join("");
   $("hook-rows").onclick = async (e) => {
+    if (e.target.closest("a")) return;
     const toggle = e.target.closest(".row-switch");
     if (toggle) {
       const h = hooks.find((h) => h.id === toggle.dataset.id);
@@ -538,6 +553,11 @@
     const row = e.target.closest("tr[data-id]");
     if (row) openEditor(row.dataset.id);
   };
+  $("sort-plugin").onclick = (event) => {
+    const column = event.currentTarget.closest("th");
+    column.ariaSort = { none: "ascending", ascending: "descending", descending: "none" }[column.ariaSort];
+    renderList();
+  };
   $("search").oninput = renderList;
   $("filter").onchange = renderList;
   $("new-hook").onclick = () => openEditor(null);
@@ -553,13 +573,7 @@
     setDirty();
   };
   $("match-query").oninput = () => {
-    $("match-query").setCustomValidity("");
     current.query = $("match-query").value;
-    setDirty();
-  };
-  $("periodic").onchange = () => {
-    $("match-query").setCustomValidity("");
-    current.periodic = $("periodic").checked;
     setDirty();
   };
   $("object-type").onchange = () => {
@@ -660,8 +674,14 @@
     }
     if (e.target.classList.contains("crawl-depth")) a.max_depth = e.target.value;
     else if (e.target.classList.contains("crawl-only-new")) a.only_new = e.target.value;
-    else if (e.target.classList.contains("config-key")) a.key = e.target.value;
-    else if (e.target.classList.contains("http-method"))
+    else if (e.target.classList.contains("config-key")) {
+      const changeInput = initial.append_fields.includes(a.key) !== initial.append_fields.includes(e.target.value);
+      a.key = e.target.value;
+      if (changeInput) {
+        if (!initial.append_fields.includes(a.key)) a.value = a.value.replace(/\r?\n/g, " ");
+        renderActions();
+      }
+    } else if (e.target.classList.contains("http-method"))
       a.method = e.target.value;
     else if (e.target.classList.contains("http-headers"))
       a.headers = e.target.value;
@@ -709,7 +729,7 @@
     }
     current.actions.push({
       type,
-      key: type === "set_config" ? "YTDLP_MAX_SIZE" : undefined,
+      key: type === "set_config" ? "YTDLP_MAX_SIZE" : type === "append_config" ? initial.append_fields[0] : undefined,
       method: "POST",
       headers: "{}",
       value: type.endsWith("_plugin")
@@ -724,13 +744,21 @@
     setDirty();
   };
   function validSearch() {
-    if (!canSearch(current) || !current.periodic || current.query?.trim()) return true;
-    const input = $("match-query");
-    input.setCustomValidity("Enter a snapshot search to check periodically.");
-    return input.reportValidity();
+    if (current.signal !== "PERIODIC" || current.query?.trim()) return true;
+    const field = $("match-fields");
+    field.querySelector(".query").focus();
+    field.querySelector(".feedback").textContent = "Enter a snapshot search.";
+    return false;
   }
-  $("save").onclick = async () => {
+  $("save").onclick = () => saveRule(false);
+  $("save-options").onchange = (event) => {
+    const run = event.target.value === "run";
+    event.target.value = "";
+    saveRule(run);
+  };
+  async function saveRule(run) {
     if (!validSearch()) return;
+    $("save").disabled = $("save-options").disabled = true;
     try {
       const response = await post("save/", outboundWebhookData(current));
       const saved = editorWebhook(response.hook),
@@ -751,10 +779,19 @@
       renderActivity();
       toast("Rule saved");
       history.replaceState(null, "", baseURL + "?rule=" + current.id);
+      if (run) {
+        // Bind the run to the saved revision, even when another editor is open.
+        await post("run/", { id: saved.id, updated: saved.updated });
+        document.querySelector('[data-tab="activity"]').click();
+      } else {
+        schedulePreview(true);
+      }
     } catch (error) {
       toast(error.message);
+    } finally {
+      $("save").disabled = $("save-options").disabled = false;
     }
-  };
+  }
   $("delete-hook").onclick = async () => {
     if (!current?.id || !confirm("Delete this rule?")) return;
     try {
@@ -775,28 +812,96 @@
         "noopener",
       );
   };
-  $("preview-button").onclick = async () => {
-    if (!validSearch()) return;
+  let previewTimer, previewRequest;
+  function schedulePreview(immediate = false) {
+    clearTimeout(previewTimer);
+    previewRequest?.abort();
+    const available = eventOf(current).can_run;
+    const options = $("save-options");
+    $("save").hidden = !!available;
+    options.hidden = !available;
+    options.options[1].text = current.enabled ? "Match new records going forward" : "Save disabled rule";
+    options.options[2].text = current.enabled ? "Also apply to all existing records" : "Apply to existing records only";
+    $("preview").hidden = !available || !current.actions.length;
+    if ($("preview").hidden) return;
+    $("match-count").textContent = "…";
+    $("preview-content").replaceChildren();
+    previewTimer = setTimeout(refreshPreview, immediate ? 0 : 250);
+  }
+  async function refreshPreview() {
+    previewRequest = new AbortController();
+    const { signal } = previewRequest;
     try {
-      const response = await post("preview/", outboundWebhookData(current));
-      const output = current.actions.map(actionSummary).join("\n");
+      // Preview must never commit a partially typed tag in the editor.
+      const response = await post("preview/", outboundWebhookData({ ...current }), signal);
+      if (signal.aborted) return;
+      const total = response.count.toLocaleString() + (response.complete ? "" : "+");
+      $("match-count").textContent = !response.complete && !response.count ? "" :
+        total + (response.complete && response.count === 1 ? " match" : " matches");
+      const output = (obj) => {
+        const requests = obj.actions.filter((a) => a.type === "http_request");
+        return current.actions.map((action) => {
+          if (action.type !== "http_request") return actionSummary(action);
+          const request = requests.shift();
+          return request.method + " " + request.endpoint + (request.body == null ? "" : "\n" + JSON.stringify(request.body, null, 2));
+        }).join("\n");
+      };
       $("preview-content").innerHTML = response.objects.length
         ? `<table><thead><tr><th>${esc(modelName(current.ref))}</th><th>Planned actions</th></tr></thead><tbody>` +
           response.objects
             .map(
               (obj) =>
-                `<tr><td>${esc(obj.label)}<details><summary>Event input</summary><pre>${esc(JSON.stringify(obj.payload, null, 2))}</pre></details></td><td class="preview-output">${esc(output).replace(/\n/g, "<br>")}</td></tr>`,
+                `<tr><td>${esc(obj.label)}<details><summary>Event input</summary><pre>${esc(JSON.stringify(obj.payload, null, 2))}</pre></details></td><td class="preview-output">${esc(output(obj)).replace(/\n/g, "<br>")}</td></tr>`,
             )
             .join("") +
           "</tbody></table>"
-        : '<div class="empty">No saved objects</div>';
-      $("preview").hidden = false;
-      $("preview").scrollIntoView({ block: "nearest", behavior: "smooth" });
+        : '<div class="empty">' + (response.complete ? "No matches" : "Preview timed out") + '</div>';
+      if (new URLSearchParams(location.search).has("preview"))
+        $("preview").scrollIntoView({ block: "nearest" });
+    } catch (error) {
+      if (signal.aborted) return;
+      $("match-count").textContent = "";
+      $("preview-content").textContent = error.message;
+    }
+  }
+
+  let refreshTimer;
+  async function refreshRuns() {
+    clearTimeout(refreshTimer);
+    if ($("activity").hidden) return;
+    try {
+      const response = await fetch(baseURL + "runs/");
+      if (!response.ok) throw Error("Could not load activity");
+      const runs = (await response.json()).runs;
+      const root = $("rule-runs");
+      root.hidden = runs.length === 0;
+      if (runs.length) $("activity-empty").hidden = true;
+      root.innerHTML = runs.map((r) => {
+        const controls = r.status === "running" ? ["Pause", "Cancel"]
+          : r.status === "paused" && !r.error ? ["Resume", "Cancel"] : [];
+        const result = " · " + r.succeeded.toLocaleString() + " succeeded · " + r.failed.toLocaleString() + " failed";
+        return `<div class="rule-run"><div><strong>${esc(r.name)}</strong> <span class="badge">${esc(r.status)}</span>
+          <div class="small muted">${esc(new Date(r.started).toLocaleString())} · ${r.scanned.toLocaleString()} scanned · ${r.matched.toLocaleString()} matched${result}</div>
+          ${r.error ? '<div class="small">' + esc(r.error) + '</div>' : ""}</div>
+          ${controls.map(label => `<button class="btn" data-run="${esc(r.id)}" data-control="${label.toLowerCase()}">${label}</button>`).join("")}</div>`;
+      }).join("");
+      if (runs.some((r) => ["running", "pausing", "cancelling"].includes(r.status)))
+        refreshTimer = setTimeout(refreshRuns, 1000);
     } catch (error) {
       toast(error.message);
     }
+  }
+  $("rule-runs").onclick = async (event) => {
+    const button = event.target.closest("[data-run]");
+    if (!button) return;
+    button.disabled = true;
+    try {
+      await post("runs/" + button.dataset.run + "/", { action: button.dataset.control });
+    } catch (error) {
+      toast(error.message);
+    }
+    await refreshRuns();
   };
-  $("close-preview").onclick = () => ($("preview").hidden = true);
   function processLogsURL(id) {
     return (
       "/admin/machine/process/?worker_type=rule&q=" + encodeURIComponent(id)
@@ -818,7 +923,7 @@
       })
       .filter((row) => row.time)
       .sort((a, b) => b.time.localeCompare(a.time));
-    $("activity-empty").hidden = activity.length > 0;
+    $("activity-empty").hidden = activity.length > 0 || !$("rule-runs").hidden;
     $("activity-rows").innerHTML = activity
       .map(
         ({ hook, time, success }) =>
@@ -837,6 +942,7 @@
         );
         closeEditor();
         if (b.dataset.tab === "activity") {
+          refreshRuns();
           try {
             const response = await fetch(baseURL + "data/");
             if (!response.ok) throw Error("Could not load activity");
@@ -851,8 +957,8 @@
   );
   function outboundWebhookData(webhook) {
     if (webhook === current) flushActionTags();
-    const search = canSearch(webhook) && (webhook.query?.trim() || webhook.periodic)
-      ? [{ type: "search", query: webhook.query?.trim() || "", periodic: !!webhook.periodic }]
+    const search = canSearch(webhook) && webhook.query?.trim()
+      ? [{ type: "search", query: webhook.query.trim() }]
       : [];
     return {
       id: webhook.id,
@@ -896,9 +1002,10 @@
           return { type: "disable_plugins", disable_plugins: [value] };
         if (type === "enable_plugin")
           return { type: "enable_plugins", enable_plugins: [value] };
-        if (type === "set_config")
+        if (type === "set_config" || type === "append_config")
           return {
             type: "config_overrides",
+            ...(type === "append_config" ? { append: true } : {}),
             config_overrides: { [action.key]: value },
           };
         if (type === "set_depth")
@@ -1371,8 +1478,6 @@
     openEditor(null);
   } else if (selected && hooks.some((h) => h.id === selected)) {
     openEditor(selected);
-    if (new URLSearchParams(location.search).has("preview"))
-      $("preview-button").click();
   }
   const selectedView = new URLSearchParams(location.search).get("view");
   if (["subscriptions", "activity", "events"].includes(selectedView))
