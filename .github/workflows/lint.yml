@@ -1,8 +1,6 @@
 name: Run linters
 
-on:
-  workflow_call:
-
+on: workflow_dispatch
 env:
   UV_NO_SOURCES: "1"
 
