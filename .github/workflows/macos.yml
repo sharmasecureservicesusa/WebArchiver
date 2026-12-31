@@ -1,10 +1,6 @@
 name: macOS compatibility
 
-on:
-  schedule:
-    - cron: '51 2,10,18 * * *'
-  workflow_dispatch:
-
+on: workflow_dispatch
 permissions:
   contents: read
   actions: read
