@@ -1,12 +1,6 @@
 name: Prepare release version
 
-on:
-  workflow_call:
-    outputs:
-      run_jobs:
-        description: Whether this revision owns its release version and should run expensive jobs
-        value: ${{ jobs.prepare.outputs.run_jobs }}
-
+on: workflow_dispatch
 permissions:
   contents: write
 
