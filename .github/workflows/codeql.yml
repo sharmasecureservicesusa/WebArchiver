@@ -1,10 +1,6 @@
 name: "CodeQL"
 
-on:
-  workflow_call:
-  schedule:
-    - cron: '33 17 * * 6'
-
+on: workflow_dispatch
 concurrency:
   group: codeql-${{ github.repository }}-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
