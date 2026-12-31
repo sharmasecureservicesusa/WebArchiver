@@ -1,15 +1,6 @@
 name: Publish website
 
-on:
-  push:
-    branches: [dev]
-  pull_request:
-  workflow_dispatch:
-  workflow_run:
-    workflows: ['Capture publicsite screenshots']
-    types: [completed]
-    branches: [dev]
-
+on: workflow_dispatch
 permissions:
   contents: read
   actions: read
