@@ -1,14 +1,6 @@
 name: Install and CLI Compatibility
 
-on:
-  workflow_call:
-    inputs:
-      platform:
-        description: Platform for install and CLI compatibility
-        required: false
-        default: linux
-        type: string
-
+on: workflow_dispatch
 env:
   DOCKER_IMAGE: archivebox-ci
   ARCHIVEBOX_IMAGE: archivebox-ci
