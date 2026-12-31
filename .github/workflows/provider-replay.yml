@@ -1,19 +1,7 @@
 name: Live provider replay
 
 # External sessions are monitored independently, never a release prerequisite.
-on:
-  push:
-    branches: [dev]
-    paths:
-      - '.github/workflows/provider-replay.yml'
-      - '.github/scripts/discover_test_matrix.py'
-      - 'archivebox/tests/test_authenticated_provider_replay.py'
-      - 'archivebox/tests/test_iwork_live_replay.py'
-      - 'archivebox/tests/test_provider_plugin_replay.py'
-  schedule:
-    - cron: '17 6,18 * * *'
-  workflow_dispatch:
-
+on: workflow_dispatch
 permissions:
   contents: read
 
