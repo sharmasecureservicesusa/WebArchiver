@@ -1,19 +1,6 @@
 name: Build Pip package
 
-on:
-  workflow_call:
-    inputs:
-      platforms:
-        description: Runner matrix for package compatibility
-        required: false
-        default: '["ubuntu-26.04"]'
-        type: string
-      full_tests:
-        description: Run the full package compatibility matrix instead of one release smoke check
-        required: false
-        default: true
-        type: boolean
-
+on: workflow_dispatch
 env:
   UV_VERSION: "0.13.5"
 
